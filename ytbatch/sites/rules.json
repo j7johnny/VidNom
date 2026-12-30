@@ -1,0 +1,60 @@
+{
+  "_comment": "網站解析規則（宣告式，Windows 與日後的 Android 版共用）。strategy: token-session = 下載期間保留播放器並轉送短效 token；sniff = 解析完即關閉瀏覽器，只在正片框架收集串流。",
+  "_generic": {
+    "label": "通用網頁嗅探",
+    "strategy": "sniff",
+    "profile": "sniff-profile",
+    "player_frame_host": null,
+    "exclude_frame_paths": [],
+    "play_selectors": [".vjs-big-play-button", ".plyr__control--overlaid", ".jw-icon-display",
+                       "button[aria-label*='Play' i]", "button[title*='Play' i]", ".play-button", "video"],
+    "max_play_attempts": 6,
+    "collect_seconds": 6,
+    "timeout_seconds": 90,
+    "close_popups": true,
+    "png_prefixed_ts": true,
+    "ad_hosts": ["doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google.com",
+                 "imasdk.googleapis.com", "exoclick.com", "exosrv.com", "trafficjunky.net", "trafficjunky.com",
+                 "juicyads.com", "popads.net", "popcash.net", "adsterra.com", "propellerads.com", "adnxs.com",
+                 "adform.net", "spotxchange.com", "springserve.com", "tsyndicate.com", "realsrv.com",
+                 "magsrv.com", "a-ads.com", "hilltopads.net", "clickadu.com", "adskeeper.com", "mgid.com",
+                 "taboola.com", "outbrain.com", "vidoomy.com", "aniview.com", "ad.plus", "adserver"]
+  },
+  "javrate": {
+    "label": "Javrate",
+    "hosts": ["javrate.com", "www.javrate.com"],
+    "strategy": "token-session",
+    "profile": "javrate-profile",
+    "token_params": ["token", "expires", "token_path"],
+    "token_api_path": "/api/token/generate",
+    "ready_cdn_host": "videocdn.avking.xyz"
+  },
+  "javhdporn": {
+    "label": "JavHDPorn",
+    "hosts": ["javhdporn.net", "www.javhdporn.net"],
+    "strategy": "sniff",
+    "profile": "partner-profile",
+    "player_frame_host": "^video\\d*\\.(?:javhdporn\\.net|bestjavporn\\.com)$",
+    "exclude_frame_paths": ["/black.html"],
+    "play_selectors": ["#video-player .play-button"],
+    "max_play_attempts": 8,
+    "collect_seconds": 5,
+    "timeout_seconds": 120,
+    "close_popups": true,
+    "png_prefixed_ts": true
+  },
+  "bestjavporn": {
+    "label": "BestJavPorn",
+    "hosts": ["bestjavporn.com", "www.bestjavporn.com"],
+    "strategy": "sniff",
+    "profile": "partner-profile",
+    "player_frame_host": "^video\\d*\\.(?:javhdporn\\.net|bestjavporn\\.com)$",
+    "exclude_frame_paths": ["/black.html"],
+    "play_selectors": ["#video-player .play-button"],
+    "max_play_attempts": 8,
+    "collect_seconds": 5,
+    "timeout_seconds": 120,
+    "close_popups": true,
+    "png_prefixed_ts": true
+  }
+}

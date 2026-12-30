@@ -1,0 +1,30 @@
+[project]
+name = "univdl"
+version = "1.1.0"
+description = "萬用影片下載器 - yt-dlp / youtube-dl / ffmpeg 的簡易 GUI"
+requires-python = ">=3.13"
+# 執行期套件：只用純 Python 套件（不含自行編譯的 .pyd），
+# 搭配官方簽章的 python.org 執行環境，才不會被「智慧型應用程式控制」封鎖。
+dependencies = [
+    "yt-dlp",          # 備援引擎 #2
+    "yt-dlp-ejs",      # YouTube JS 挑戰解算
+    "certifi",
+    "mutagen",         # 嵌入封面/中繼資料
+    "websockets",
+    "aiohttp",         # pytubefix 需要（C 加速模組會被移除，改用純 Python 版）
+    "websocket-client",  # 網站解析 / 通用嗅探：原生 CDP 連線
+    "urllib3",
+    "typing_extensions",
+    "sv-ttk",          # Windows 11 風格主題（純 Tcl）
+]
+# 網站解析 / 嗅探使用系統內建的 WebView2（建置時內附微軟簽章的 WebView2Loader.dll），不需要 selenium / EdgeDriver。
+# pytubefix（獨立引擎）另外以 --no-deps 安裝：它依賴的 nodejs-wheel-binaries
+# 會被替換成程式內附的 Deno，見 ytbatch/ptf_engine.py 與 build.ps1。
+
+[dependency-groups]
+dev = [
+    "pillow",          # 只在建置時產生圖示
+]
+
+[tool.uv]
+package = false

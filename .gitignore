@@ -1,0 +1,18 @@
+# 建置產物（安裝檔單檔超過 GitHub 100 MB 上限，請放 Releases）
+dist/
+__pycache__/
+*.pyc
+.venv/
+.univdl-parts/
+
+# Android
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+keystore.properties
