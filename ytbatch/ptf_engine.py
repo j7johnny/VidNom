@@ -186,6 +186,7 @@ def main(argv: list[str]) -> int:
     _install_deno_shim()
     if argv and argv[0] == "--version":
         import pytubefix
+        from pytubefix import Channel, Playlist, YouTube  # noqa: F401  確認下載時需要的部分也能載入
         print(getattr(pytubefix, "__version__", None) or _pkg_version())
         return 0
     if len(argv) < 2 or argv[0] != "--json":

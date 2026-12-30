@@ -94,9 +94,12 @@ class Job:
         return host or "?"
 
     def to_dict(self) -> dict:
-        return {k: getattr(self, k) for k in ("url", "playlist", "kind", "status", "title", "note", "custom_name",
-                                              "engine_pref", "mode_pref", "files", "out_dir", "added", "media",
-                                              "analysis", "quality_pref")}
+        d = {k: getattr(self, k) for k in ("url", "playlist", "kind", "status", "title", "note", "custom_name",
+                                           "engine_pref", "mode_pref", "files", "out_dir", "added", "media",
+                                           "analysis", "quality_pref")}
+        if self.media and self.media.get("cookies"):   # Cookie 等同登入憑證，不寫進佇列檔
+            d["media"] = {k: v for k, v in self.media.items() if k != "cookies"} | {"cookies_dropped": True}
+        return d
 
 
 def _filter_of(status: str) -> str:
@@ -174,6 +177,7 @@ class App(tk.Tk):
         self.lock = threading.Lock()
         self.log_lock = threading.Lock()
         self.browser_lock = threading.Lock()   # 專用瀏覽器設定檔一次只給一個工作用
+        self.proc_lock = threading.Lock()      # 讓「檢查是否已取消＋啟動子程序」與「取消」不會交錯
         self.title_q: queue.Queue = queue.Queue()
         self.title_workers = 0
         self._ver_cache: dict = {}
@@ -1020,11 +1024,34 @@ class App(tk.Tk):
             b.configure(state="normal" if st[k] else "disabled")
 
     # ---- 佇列操作
+    def _cancel_job(self, j: Job):
+        with self.proc_lock:
+            j.cancel = True
+            proc = j.proc
+        if proc:
+            core.kill_tree(proc)
+
+    def _popen(self, j: Job, cmd: list[str], **kw) -> subprocess.Popen | None:
+        """啟動工作的子程序；工作已取消時不啟動並回傳 None。"""
+        with self.proc_lock:
+            if j.cancel:
+                return None
+            j.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      env=core.tool_env(), creationflags=core.CREATE_NO_WINDOW, **kw)
+            return j.proc
+
+    def _acquire_browser(self, j: Job) -> bool:
+        """等待專用瀏覽器。回傳 True 才持有鎖；工作被取消時一定不會留著鎖。"""
+        while not j.cancel:
+            if self.browser_lock.acquire(timeout=0.5):
+                if not j.cancel:
+                    return True
+                self.browser_lock.release()
+        return False
+
     def _remove_job(self, j: Job):
         if j.status in ACTIVE:
-            j.cancel = True
-            if j.proc:
-                core.kill_tree(j.proc)
+            self._cancel_job(j)
         self.jobs.pop(j.id, None)
         if j.id in self.order:
             self.order.remove(j.id)
@@ -1227,7 +1254,7 @@ class App(tk.Tk):
         j = js[0]
         cur = j.display_name()
         if j.status == "完成" and not j.playlist and self._existing_files(j):
-            cur = self._existing_files(j)[0].stem
+            cur = engine.media_stem(self._existing_files(j)[0])
         hint = "清單資料夾名稱" if j.playlist else "檔案名稱（不含副檔名）"
         new = simpledialog.askstring("重新命名", f"新的{hint}：\n（下載前、下載中、下載後都可以改）",
                                      initialvalue=cur, parent=self)
@@ -1261,10 +1288,8 @@ class App(tk.Tk):
                     folder.rename(dst)
                     j.files = [str(dst / f.name) for f in files]
             else:
-                main, renamed = files[0], []
-                for f in files:   # 影片與同名字幕一起改
-                    rest = f.name[len(main.stem):] if f.name.startswith(main.stem) else f.suffix
-                    dst = _unique(f.with_name(new + rest))
+                renamed = []   # 影片與同名字幕一起改（保留字幕的語言代碼）
+                for f, dst in zip(files, engine.group_targets(files, engine.media_stem(files[0]), new, files[0].parent)):
                     if f != dst:
                         f.rename(dst)
                     renamed.append(str(dst))
@@ -1297,21 +1322,22 @@ class App(tk.Tk):
             if j.status in ACTIVE:
                 continue
             j._prev_status = j.status
+            j.cancel = False
             j.status, j.note = "分析中", ""
             self._render(j)
             threading.Thread(target=self._analyze_job, args=(j, opts), daemon=True).start()
 
     def _analyze_job(self, j: Job, opts):
-        data, err = None, ""
+        data, err, got_lock = None, "", False
         try:
             if j.media or sites.site_of(j.url):
                 eng = "direct" if j.media else "site"
                 cmd = engine.engine_cmd(eng) + engine.build_args(opts, j.url, j.playlist, eng, media=j.media, analyze=True)
-                with self.browser_lock if eng == "site" else _nullcontext():
-                    j.cur_engine = eng
-                    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.PIPE,
-                                         env=core.tool_env(), creationflags=core.CREATE_NO_WINDOW)
-                    j.proc = p
+                if eng == "site":
+                    got_lock = self._acquire_browser(j)
+                j.cur_engine = eng
+                p = self._popen(j, cmd, stdin=subprocess.PIPE)
+                if p:
                     for raw in p.stdout:
                         line = raw.decode("utf-8", "replace").rstrip()
                         j.log_lines.append(line)
@@ -1331,7 +1357,15 @@ class App(tk.Tk):
                 ck = self.s.get("cookies")
                 if ck and ck != "不使用":
                     cmd[-2:-2] = ["--cookies-from-browser", ck]
-                rc, out = core.run_capture(cmd, timeout=120)
+                rc, out = -1, ""
+                if p := self._popen(j, cmd, stdin=subprocess.DEVNULL):
+                    try:
+                        out = p.communicate(timeout=120)[0].decode("utf-8", "replace")
+                    except subprocess.TimeoutExpired:
+                        core.kill_tree(p)
+                        p.communicate()
+                        raise RuntimeError("分析逾時") from None
+                    rc = p.returncode
                 start = out.find("{")
                 if rc == 0 and start >= 0:
                     info = json.loads(out[start:])
@@ -1344,6 +1378,8 @@ class App(tk.Tk):
         except Exception as e:  # noqa: BLE001
             err = str(e)
         finally:
+            if got_lock:
+                self.browser_lock.release()
             j.proc = None
             j.cur_engine = ""
         if data:
@@ -1352,6 +1388,8 @@ class App(tk.Tk):
                 j.title = data["title"]
             hs = data.get("heights") or []
             j.note = f"分析完成：{'最高 ' + str(hs[0]) + 'p' if hs else '畫質未標示'}，字幕 {len(data.get('subtitles') or {})} 種"
+        elif j.cancel:
+            j.note = "分析已取消"
         else:
             j.note = f"分析失敗：{self._short_err(err) if err else '沒有結果'}"
             j.last_error = err
@@ -1400,9 +1438,7 @@ class App(tk.Tk):
     def stop_sel(self):
         for j in self._sel_jobs():
             if j.status in ACTIVE:
-                j.cancel = True
-                if j.proc:
-                    core.kill_tree(j.proc)
+                self._cancel_job(j)
 
     def show_job_log(self):
         js = self._sel_jobs()
@@ -1453,7 +1489,11 @@ class App(tk.Tk):
             if st == "完成":
                 j.progress = 100.0
                 self._render(j)
+            elif st == "等待中" and (j.media or {}).get("cookies_dropped"):
+                j.note = "登入資訊不會存檔；若下載失敗請重新嗅探"
+                self._render(j)
         if data:
+            self._save_queue()   # 舊版佇列檔可能含 Cookie，立即以不含 Cookie 的內容覆蓋
             self.status.set(f"已還原上次的佇列（{len(data)} 項）")
         self._update_total()
 
@@ -1482,11 +1522,14 @@ class App(tk.Tk):
         self.log(f"=== 開始下載（{desc}） ===", "info")
         while self.running:
             with self.lock:
+                if not self.running:   # 與 stop_all 互斥：停止之後不可再派出新工作
+                    break
                 waiting = [self.jobs[i] for i in list(self.order) if i in self.jobs and self.jobs[i].status == "等待中"]
                 if not waiting and self.active == 0:
                     break
                 if waiting and self.active < opts["concurrency"]:
                     j = waiting[0]
+                    j.cancel = False   # 先前分析被停止時留下的旗標不可影響這次下載
                     j.status = "準備中"
                     self.active += 1
                     threading.Thread(target=self._run_job, args=(j, opts), daemon=True).start()
@@ -1545,16 +1588,14 @@ class App(tk.Tk):
                     continue
                 got_lock = False
                 if eng in BROWSER_ENGINES:
-                    if not self.browser_lock.acquire(blocking=False):
+                    got_lock = self.browser_lock.acquire(blocking=False)
+                    if not got_lock:
                         j.status, j.engine = "排隊中", label
                         j.note = "等待其他網站解析完成（專用瀏覽器一次一個）"
                         self._refresh(j)
-                        while not self.browser_lock.acquire(timeout=0.5):
-                            if j.cancel:
-                                break
-                    got_lock = not j.cancel
-                    if j.cancel:
-                        j.status = "已取消"
+                        got_lock = self._acquire_browser(j)
+                    if not got_lock:
+                        j.status, j.note = "已取消", ""
                         break
                 try:
                     files_out = core.TMP_DIR / f"job{j.id}-{eng}.txt"
@@ -1579,7 +1620,7 @@ class App(tk.Tk):
                 finally:
                     if got_lock:
                         self.browser_lock.release()
-                if j.cancel:
+                if j.cancel and rc != 0:   # rc == 0：停止前就已經下載完成
                     j.status, j.note = "已取消", ""
                     break
                 if rc == 0:
@@ -1622,15 +1663,15 @@ class App(tk.Tk):
                 seen.add(p)
                 out.append(p)
         if out and not j.title and not j.playlist and not j.custom_name:
-            j.title = Path(out[0]).stem
+            j.title = engine.media_stem(Path(out[0]))
         return out
 
     def _exec(self, j: Job, cmd: list[str], stdin_pipe: bool = False) -> int:
-        j.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  stdin=subprocess.PIPE if stdin_pipe else subprocess.DEVNULL,
-                                  env=core.tool_env(), creationflags=core.CREATE_NO_WINDOW)
+        proc = self._popen(j, cmd, stdin=subprocess.PIPE if stdin_pipe else subprocess.DEVNULL)
+        if not proc:
+            return -1
         last_ui = 0.0
-        for raw in iter(j.proc.stdout.readline, b""):
+        for raw in iter(proc.stdout.readline, b""):
             line = raw.decode("utf-8", errors="replace").rstrip()
             if not line:
                 continue
@@ -1676,15 +1717,14 @@ class App(tk.Tk):
             else:
                 self.log(f"[#{j.id}] {line}")
             self._refresh(j)
-        return j.proc.wait()
+        return proc.wait()
 
     def stop_all(self):
-        self.running = False
+        with self.lock:
+            self.running = False
         for j in self.jobs.values():
             if j.status in ACTIVE:
-                j.cancel = True
-                if j.proc:
-                    core.kill_tree(j.proc)
+                self._cancel_job(j)
         self.status.set("已停止（網站解析的未完成檔案會保留，重新下載時會接續）")
         self.btn_start.configure(state="normal")
 
@@ -1786,9 +1826,22 @@ class App(tk.Tk):
 
     def add_media_jobs(self, medias: list[dict], start: bool = True) -> int:
         from .site_engine import clean_title
-        known = {j.url for j in self.jobs.values() if j.status != "完成"}
+        def ident(m):   # 同一個媒體網址在不同頁面可能是不同影片
+            return m["url"], m.get("page_url"), m.get("page_title") or m.get("title")
+        stale = {ident(j.media): j for j in self.jobs.values() if j.status != "完成" and j.status not in ACTIVE
+                 and (j.media or {}).get("cookies_dropped")}
+        known = {j.url for j in self.jobs.values() if j.status != "完成" and j not in stale.values()}
         n = 0
         for m in medias:
+            if ident(m) in stale:   # 重新開啟程式後失去登入資訊的項目：以這次嗅探的結果補回
+                j = stale.pop(ident(m))
+                with self.lock:   # 派工執行緒可能剛好把它拿去下載；已開始的就不動
+                    if j.status not in ACTIVE:
+                        # 這次仍拿不到 Cookie（例如嗅探視窗已關閉）就保留標記，之後還能再補
+                        j.media = m if m.get("cookies") else m | {"cookies_dropped": True}
+                        self._reset(j)
+                        n += 1
+                continue
             if m["url"] in known:
                 continue
             self._add_job(m["url"], False, "media", title=clean_title(m.get("title") or ""), media=m)
@@ -1811,14 +1864,6 @@ class App(tk.Tk):
         self.collect_settings()
         self._save_queue()
         self.destroy()
-
-
-class _nullcontext:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
 
 
 def _unique(path: Path) -> Path:

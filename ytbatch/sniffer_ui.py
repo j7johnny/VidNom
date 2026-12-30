@@ -232,9 +232,11 @@ class SnifferWindow(tk.Toplevel):
                 except Exception:  # noqa: BLE001
                     pass
             title = self.sniffer.page_title_for(it) if self.sniffer else (it.page_title or "video")
+            page_title = title   # 未加後綴的原始標題，用來辨識是不是同一部影片
             if len(its) > 1 and sum(1 for o in its if o.page_title == it.page_title) > 1:
                 title += f" ({it.quality() or it.kind})"
             medias.append({"url": it.url, "kind": it.kind, "page_url": it.page_url, "title": title,
+                           "page_title": page_title,
                            "headers": it.headers, "cookies": cookies, "quality": it.quality(),
                            "duration": it.duration})
         n = self.app.add_media_jobs(medias, start=start)

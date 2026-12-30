@@ -21,7 +21,7 @@ from urllib.parse import urljoin, urlsplit
 
 import websocket
 
-from . import GENERIC
+from . import GENERIC, media_key, query_params
 from .browser import EDGE_FLAGS, PROFILE_ROOT, edge_binary, free_port, prepare_profile
 
 SEGMENT_RE = re.compile(r"(?:\.(?:ts|m4s|m4f|aac|cmfv|cmfa)$)|(?:/(?:seg|segment|chunk|frag|fragment)[-_]?\d)|(?:[-_](?:seg|chunk|frag)[-_]?\d+\.)", re.I)
@@ -49,10 +49,70 @@ def classify(url: str, mime: str = "", rtype: str = "") -> str | None:
     return None
 
 
+# 與「是哪一部影片」無關的頁面參數（播放位置、來源追蹤）
+PAGE_NOISE = re.compile(r"t|time_continue|si|feature|pp|ab_channel|utm_.+", re.I)
+PAGE_IDENTITY = re.compile(r"v|id|vid|video_?id|viewkey", re.I)   # 明確指出影片的參數：有無也必須一致
+
+
+def _params(url: str) -> dict[str, list[str]]:
+    d: dict[str, list[str]] = {}
+    for k, v in query_params(url):
+        d.setdefault(k, []).append(v)
+    return d
+
+
+def _is_branch(url: str, listed: str) -> bool:
+    """url 是否為主清單列出的分支 listed；播放器請求時可以多帶參數，但清單已有的參數必須相同。"""
+    a, b = urlsplit(url), urlsplit(listed)
+    if (a.netloc, a.path) != (b.netloc, b.path):
+        return False
+    have = _params(url)
+    return all(have.get(k) == v for k, v in _params(listed).items())
+
+
 def _same_page(a: str, b: str) -> bool:
-    """同一個頁面（忽略查詢參數與 # 片段；不少播放器頁面載入後會改寫網址參數）。"""
+    """同一個頁面。不少播放器頁面載入後會增減網址參數，因此只看兩邊都有的參數：
+    值不同（例如 watch?v=A 與 watch?v=B）就是不同頁面。"""
     sa, sb = urlsplit(a or ""), urlsplit(b or "")
-    return bool(sa.netloc) and (sa.netloc, sa.path.rstrip("/")) == (sb.netloc, sb.path.rstrip("/"))
+    if not sa.netloc or (sa.netloc, sa.path.rstrip("/")) != (sb.netloc, sb.path.rstrip("/")):
+        return False
+    qa, qb = _params(a), _params(b)
+    return all(qa.get(k) == qb.get(k) for k in qa.keys() | qb.keys()
+               if PAGE_IDENTITY.fullmatch(k) or (k in qa and k in qb and not PAGE_NOISE.fullmatch(k)))
+
+
+def _require_http(url: str) -> None:
+    if urlsplit(url).scheme.lower() not in ("http", "https"):
+        raise ValueError("播放清單指向非 http(s) 位址，已略過。")
+
+
+def _cookie_host_ok(c: dict, url: str) -> bool:
+    """網域範圍：有前導點的 Cookie 適用子網域，沒有的只限同一主機。"""
+    host, dom = (urlsplit(url).hostname or "").lower(), (c.get("domain") or "").lower()
+    return (host == dom[1:] or host.endswith(dom)) if dom.startswith(".") else bool(dom) and host == dom
+
+
+def _cookie_applies(c: dict, url: str) -> bool:
+    """瀏覽器對這個網址是否會送出這個 Cookie（網域、路徑、Secure）。"""
+    sp = urlsplit(url)
+    if not _cookie_host_ok(c, url) or (c.get("secure") and sp.scheme.lower() != "https"):
+        return False
+    path, scope = sp.path or "/", c.get("path") or "/"
+    return path == scope or (path.startswith(scope) and (scope.endswith("/") or path[len(scope)] == "/"))
+
+
+class _ScopedRedirect(urllib.request.HTTPRedirectHandler):
+    """重新導向時依新網址重新決定 Cookie，而不是把原本的 Cookie 帶過去。"""
+
+    def __init__(self, cookie_header):
+        self.cookie_header = cookie_header
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _require_http(newurl)
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and (ck := self.cookie_header(newurl)):
+            new.add_unredirected_header("Cookie", ck)
+        return new
 
 
 def is_ad_host(host: str) -> bool:
@@ -115,7 +175,7 @@ class LiveSniffer:
         self.pending: dict[int, list] = {}
         self.lock = threading.Lock()
         self.alive = False
-        self.master_children: dict[str, int] = {}  # 變體網址（不含 query）-> 主清單 item id
+        self.master_children: dict[str, tuple[str, int]] = {}  # 變體的 media_key -> (變體網址, 主清單 item id)
         self.host = None                           # WebView2Host（互動視窗）
         self.kind = ""
         self.page_session = None                   # 頂層分頁的 CDP session（前往網址 / 上一頁用）
@@ -374,31 +434,31 @@ class LiveSniffer:
                 self._found(r["url"], kind, r.get("mimeType", ""), size, sid, p["requestId"])
 
     # ------------------------------------------------------------ 媒體整理
-    @staticmethod
-    def _key(url: str) -> str:
-        sp = urlsplit(url)
-        return f"{sp.netloc}{sp.path}"   # 同一檔案常帶不同的 token / range 參數
-
     def _found(self, url, kind, mime, size, sid, request_id):
-        key = self._key(url)
+        key = media_key(url)   # 同一檔案常帶不同的 token / range 參數
         page_id = self._page_of(sid)
         page = self.targets.get(page_id, {}) if page_id else {}
         item = self.items.get(key)
+        if (item and item.url != url and item.page_url and page.get("url")
+                and not _same_page(item.page_url, page["url"])):
+            key = f"{key}#{media_key(page['url'])}"   # 只差 token 但來自不同影片頁：可能是另一部影片
+            item = self.items.get(key)
         if item:
             changed = False
             if size and not item.size:
                 item.size, changed = size, True
-            if item.url != url:   # 保留最新的網址（token 較新）
+            if item.url != url:   # 保留最新的網址（token 較新）與對應的標頭
                 item.url, changed = url, True
+                item.headers = dict(self.req_headers.get((sid, request_id), {})) or item.headers
             if changed:
                 self.on_event("update", item)
             return
         headers = dict(self.req_headers.get((sid, request_id), {}))
         item = MediaItem(next(self.ids), url, kind, mime, size, page.get("url", ""), page.get("title", ""), headers)
         item.ad = is_ad_host(urlsplit(url).hostname)
-        parent = self.master_children.get(key)
-        if parent is not None:
-            item.child_of = parent
+        parents = [v for v in list(self.master_children.values()) if _is_branch(url, v[0])]
+        if parents:   # 多個符合時取參數最完整的
+            item.child_of = max(parents, key=lambda v: len(query_params(v[0])))[1]
         self.items[key] = item
         self.by_id[item.id] = item
         self.on_event("media", item)
@@ -421,28 +481,30 @@ class LiveSniffer:
         return title
 
     def cookies_for(self, *urls) -> list:
-        """目前瀏覽器中，與這些網址相關的 Cookie（下載時帶上）。"""
+        """目前瀏覽器中，與這些網址的主機相關的 Cookie（交給下載器，由它依路徑與 Secure 決定何時送出）。"""
         res = self.call("Storage.getCookies") or {}
-        hosts = {(urlsplit(u).hostname or "").lower() for u in urls if u}
-        out = []
-        for c in res.get("cookies", []):
-            d = c.get("domain", "").lstrip(".").lower()
-            if any(h == d or h.endswith("." + d) for h in hosts):
-                out.append({k: c.get(k) for k in ("name", "value", "domain", "path", "expires", "secure")})
-        return out
+        return [{k: c.get(k) for k in ("name", "value", "domain", "path", "expires", "secure")}
+                for c in res.get("cookies", []) if any(_cookie_host_ok(c, u) for u in urls if u)]
+
+    def _cookie_header(self, url: str) -> str:
+        return "; ".join(f"{c['name']}={c['value']}" for c in self.cookies_for(url) if _cookie_applies(c, url))
 
     def _fetch(self, item: MediaItem, url: str, limit=2_000_000) -> str:
+        _require_http(url)   # 清單內容由網站決定，不可讓它開啟 file:// 等本機資源
         h = {k: v for k, v in item.headers.items()}
         h.setdefault("User-Agent", "Mozilla/5.0")
-        cookies = self.cookies_for(url)
-        if cookies:
-            h["Cookie"] = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+        cookie = self._cookie_header(url)
         import ssl
         from .. import core
         last = None
         for ctx in core._ssl_contexts():   # 系統憑證 → certifi（Windows 常缺中繼憑證）
             try:
-                with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=15, context=ctx) as r:
+                req = urllib.request.Request(url, headers=h)
+                if cookie:
+                    req.add_unredirected_header("Cookie", cookie)
+                opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx),
+                                                     _ScopedRedirect(self._cookie_header))
+                with opener.open(req, timeout=15) as r:
                     return r.read(limit).decode("utf-8", "replace")
             except urllib.error.URLError as e:
                 if not isinstance(e.reason, ssl.SSLError):
@@ -471,13 +533,14 @@ class LiveSniffer:
                     nxt = next((l.strip() for l in lines[i + 1:] if l.strip() and not l.startswith("#")), None)
                     if nxt:
                         vurl = urljoin(item.url, nxt)
+                        if not vurl.lower().startswith(("http://", "https://")):
+                            continue
                         item.variants.append((int(res.group(2)) if res else None, int(bw.group(1)) if bw else 0, vurl))
-                        k = self._key(vurl)
-                        self.master_children[k] = item.id
-                        child = self.items.get(k)
-                        if child and child.id != item.id:
-                            child.child_of = item.id
-                            self.on_event("update", child)
+                        self.master_children[media_key(vurl)] = (vurl, item.id)
+                        for child in list(self.items.values()):
+                            if child.id != item.id and child.child_of is None and _is_branch(child.url, vurl):
+                                child.child_of = item.id
+                                self.on_event("update", child)
             item.variants.sort(key=lambda v: (v[0] or 0, v[1]), reverse=True)
             if "SESSION-KEY" in text and re.search(r"KEYFORMAT=\"(?!identity)", text):
                 item.drm = True

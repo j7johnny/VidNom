@@ -1,6 +1,7 @@
 """路徑、工具定位、多重下載方式、元件更新器。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -10,8 +11,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import zipfile
+import zipimport
 from pathlib import Path
 
 APP_NAME = "UniVDL"
@@ -146,10 +149,15 @@ def _dl_urllib(url: str, dest: Path, progress=None) -> None:
                     done += len(chunk)
                     if progress and total:
                         progress(done / total * 100)
+            if total and done != total:   # 連線中途斷掉時 read() 只會正常結束，不會丟出例外
+                raise RuntimeError(f"下載不完整（{done} / {total} bytes）")
             return
         except ssl.SSLError as e:
             last_err = e
-            continue
+        except urllib.error.URLError as e:   # urlopen 會把憑證錯誤包成 URLError
+            if not isinstance(e.reason, ssl.SSLError):
+                raise
+            last_err = e
     raise last_err or RuntimeError("SSL 失敗")
 
 
@@ -171,7 +179,15 @@ def _dl_powershell(url: str, dest: Path, progress=None) -> None:
         raise RuntimeError(p.stderr.decode(errors="replace").strip()[:300])
 
 
-def download(url: str, dest: Path, log=print, progress=None) -> Path:
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download(url: str, dest: Path, log=print, progress=None, sha256: str | None = None) -> Path:
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".part")
@@ -183,6 +199,8 @@ def download(url: str, dest: Path, log=print, progress=None) -> Path:
             fn(url, tmp, progress)
             if tmp.stat().st_size == 0:
                 raise RuntimeError("檔案大小為 0")
+            if sha256 and _sha256(tmp) != sha256.lower():
+                raise RuntimeError("檔案雜湊不符（下載不完整或遭竄改）")
             os.replace(tmp, dest)
             return dest
         except Exception as e:  # noqa: BLE001
@@ -211,6 +229,32 @@ def _extract_from_zip(zip_path: Path, names: list[str], dest_dir: Path) -> list[
     return got
 
 
+def _zip_problem(zip_path: Path, package: str) -> str | None:
+    """更新後的 Python 模組 zip 是否可用；有問題時回傳原因。
+
+    zip 損壞時 Python 會改用內建模組，光看 --version 成功無法發現。"""
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            if f"{package}/__init__.py" not in z.namelist():
+                return f"{zip_path.name} 內沒有 {package} 套件"
+            if bad := z.testzip():
+                return f"{zip_path.name} 內的 {bad} 已損壞"
+        loader = zipimport.zipimporter(str(zip_path))
+        loader.invalidate_caches()   # 同一路徑剛被更新過，不能用舊的目錄快取
+        loader.get_code(package)     # 確認 Python 真的能從這個 zip 載入，而不是退回內建版
+        return None
+    except Exception as e:  # noqa: BLE001
+        return f"{zip_path.name} 無法讀取（{e}）"
+
+
+def _module_problem(*mods: tuple[str, str]) -> str | None:
+    for fname, package in mods:
+        p = PYLIB_DIR / fname
+        if p.exists() and (why := _zip_problem(p, package)):
+            return why
+    return None
+
+
 # ---------------------------------------------------------------- 版本查詢
 def _first_line(text: str) -> str:
     for line in text.splitlines():
@@ -229,6 +273,8 @@ def ver_ytdlp_exe() -> str | None:
 
 
 def ver_ytdlp_module() -> str | None:
+    if why := _module_problem(("yt_dlp.zip", "yt_dlp"), ("yt_dlp_ejs.zip", "yt_dlp_ejs")):
+        return f"錯誤: 更新檔損壞，目前使用內建版：{why}"
     rc, out = run_capture(self_cmd() + ["--engine", "yt-dlp", "--version"])
     src = "已更新版" if (PYLIB_DIR / "yt_dlp.zip").exists() else "內建版"
     return f"{_first_line(out)} ({src})" if rc == 0 else f"錯誤: {_first_line(out)}"
@@ -247,7 +293,11 @@ def ver_ffmpeg() -> str | None:
         return None
     rc, out = run_capture([str(p), "-version"])
     m = re.search(r"ffmpeg version (\S+)", out)
-    return m.group(1) if m else _first_line(out)
+    probe = p.with_name("ffprobe.exe")
+    if rc == 0 and m and probe.exists():   # 兩個檔案一起更新，合併影音時都會用到
+        rc, out = run_capture([str(probe), "-version"])
+        out = f"ffprobe 無法執行 {out}"
+    return m.group(1) if rc == 0 and m else f"錯誤: {_first_line(out) or f'exit {rc}'}"
 
 
 def ver_deno() -> str | None:
@@ -255,7 +305,8 @@ def ver_deno() -> str | None:
     if not p:
         return None
     rc, out = run_capture([str(p), "--version"])
-    return _first_line(out)
+    line = _first_line(out)
+    return line if rc == 0 and re.match(r"deno \d", line) else f"錯誤: {line or f'exit {rc}'}"
 
 
 # ---------------------------------------------------------------- 更新器（每個元件多種方式）
@@ -275,12 +326,12 @@ def upd_ytdlp_exe(log=print, progress=None, channel="stable") -> None:
     download(f"{GH}/{repo}/releases/latest/download/yt-dlp.exe", exe, log, progress)
 
 
-def _pypi_wheel(pkg: str, log) -> tuple[str, str]:
+def _pypi_wheel(pkg: str, log) -> tuple[str, str, str | None]:
     data = fetch_json(f"https://pypi.org/pypi/{pkg}/json", log)
     ver = data["info"]["version"]
     for f in data["urls"]:
         if f["packagetype"] == "bdist_wheel" and f["filename"].endswith("py3-none-any.whl"):
-            return ver, f["url"]
+            return ver, f["url"], (f.get("digests") or {}).get("sha256")
     raise RuntimeError(f"PyPI 上找不到 {pkg} 的通用 wheel")
 
 
@@ -288,8 +339,8 @@ def upd_ytdlp_module(log=print, progress=None, channel="stable") -> None:
     try:
         log("  方式 1：從 PyPI 下載 yt-dlp 與 yt-dlp-ejs wheel")
         for pkg, fname in (("yt-dlp", "yt_dlp.zip"), ("yt-dlp-ejs", "yt_dlp_ejs.zip")):
-            ver, url = _pypi_wheel(pkg, log)
-            download(url, PYLIB_DIR / fname, log, progress)
+            ver, url, digest = _pypi_wheel(pkg, log)
+            download(url, PYLIB_DIR / fname, log, progress, sha256=digest)
             log(f"    {pkg} {ver} ✔")
         return
     except Exception as e:  # noqa: BLE001
@@ -299,6 +350,8 @@ def upd_ytdlp_module(log=print, progress=None, channel="stable") -> None:
 
 
 def ver_pytubefix() -> str | None:
+    if why := _module_problem(("pytubefix.zip", "pytubefix")):
+        return f"錯誤: 更新檔損壞，目前使用內建版：{why}"
     rc, out = run_capture(self_cmd() + ["--engine", "pytubefix", "--version"])
     src = "已更新版" if (PYLIB_DIR / "pytubefix.zip").exists() else "內建版"
     lines = [l for l in out.splitlines() if l.strip() and "Warning" not in l]
@@ -308,8 +361,8 @@ def ver_pytubefix() -> str | None:
 def upd_pytubefix(log=print, progress=None, channel="stable") -> None:
     log("  方式 1：從 PyPI 下載 pytubefix wheel")
     try:
-        ver, url = _pypi_wheel("pytubefix", log)
-        download(url, PYLIB_DIR / "pytubefix.zip", log, progress)
+        ver, url, digest = _pypi_wheel("pytubefix", log)
+        download(url, PYLIB_DIR / "pytubefix.zip", log, progress, sha256=digest)
         log(f"    pytubefix {ver} ✔")
         return
     except Exception as e:  # noqa: BLE001
@@ -354,7 +407,7 @@ def ver_webview2() -> str | None:
     vf = loader.with_name("WebView2Loader.version")
     lv = vf.read_text(encoding="utf-8").strip() if vf.exists() else "已安裝"
     if not rt:
-        return f"錯誤: 這台電腦沒有 WebView2 執行環境（將改用 Edge）；Loader {lv}"
+        return f"沒有 WebView2 執行環境（將改用 Edge）；Loader {lv}"
     return f"執行環境 {rt}；Loader {lv}"
 
 
@@ -420,8 +473,8 @@ def upd_ffmpeg(log=print, progress=None, channel="stable") -> None:
             with tempfile.TemporaryDirectory(dir=DATA_DIR) as td:
                 z = download(url, Path(td) / "ffmpeg.zip", log, progress)
                 got = _extract_from_zip(z, ["ffmpeg.exe", "ffprobe.exe"], BIN_DIR)
-                if "ffmpeg.exe" not in got:
-                    raise RuntimeError("壓縮檔內找不到 ffmpeg.exe")
+                if missing := {"ffmpeg.exe", "ffprobe.exe"} - set(got):
+                    raise RuntimeError(f"壓縮檔內找不到 {'、'.join(sorted(missing))}")
             v = ver_ffmpeg()
             if _bad(v):  # 這個來源的版本無法執行 → 換下一個來源
                 raise RuntimeError(f"下載的 ffmpeg 無法執行：{v}")
@@ -472,7 +525,7 @@ COMPONENT_FILES = {
     "pytubefix": [PYLIB_DIR / "pytubefix.zip"],
     "ffmpeg": [BIN_DIR / "ffmpeg.exe", BIN_DIR / "ffprobe.exe"],
     "deno": [BIN_DIR / "deno.exe"],
-    "webview2": [BIN_DIR / "WebView2Loader.dll"],
+    "webview2": [BIN_DIR / "WebView2Loader.dll", BIN_DIR / "WebView2Loader.version"],
 }
 
 
@@ -484,6 +537,7 @@ def safe_update(key, ufn, vfn, log=print, progress=None, channel="stable"):
     """更新前備份；新版無法執行（例如剛發布、尚無信譽而被 Windows 封鎖）就還原舊版。"""
     files = COMPONENT_FILES.get(key, [])
     baks = []
+    absent = [f for f in files if not f.exists()]   # 更新前不存在的檔案，失敗時要移除
     for f in files:
         if f.exists():
             b = f.with_name(f.name + ".bak")
@@ -503,6 +557,13 @@ def safe_update(key, ufn, vfn, log=print, progress=None, channel="stable"):
             except OSError as e:
                 log(f"  ↳ 還原 {f.name} 失敗：{e}")
         baks = []
+        for f in absent:
+            try:
+                if f.exists():
+                    f.unlink()
+                    log(f"  ↳ 已移除無法使用的 {f.name}")
+            except OSError as e:
+                log(f"  ↳ 移除 {f.name} 失敗：{e}")
         raise
     finally:
         for _f, b in baks:

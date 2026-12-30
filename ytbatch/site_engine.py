@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -18,10 +19,9 @@ import time
 from pathlib import Path
 
 from . import core
-from .engine import AUDIO_Q, height_of, safe_name
+from .engine import AUDIO_Q, SUB_EXT, group_targets, height_of, safe_name
 
-MEDIA_EXT = ('.mp4', '.mkv', '.webm', '.ts', '.mov', '.m4a', '.mp3', '.opus', '.flac', '.wav', '.aac', '.ogg')
-SUB_EXT = ('.vtt', '.srt', '.ass', '.ttml')
+MEDIA_EXT = ('.mp4', '.mkv', '.webm', '.ts', '.mov', '.m4a', '.mp3', '.opus', '.flac', '.wav', '.aac', '.ogg', '.weba')
 
 
 def _out(msg: str) -> None:
@@ -76,6 +76,37 @@ def clean_title(title: str) -> str:
     return " - ".join(keep).strip() or "video"
 
 
+def _format_opts(opts: dict) -> dict:
+    """yt-dlp 的格式選擇設定；下載與續傳辨識共用，兩邊才會選到同一個來源。"""
+    h = height_of(opts.get("v_quality"))
+    if opts.get("mode") == "audio":
+        fmt = "ba/b"
+    elif h:
+        fmt = f"bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"
+    else:
+        fmt = "bestvideo*+bestaudio/best"
+    return {"format": fmt, "format_sort": ["res", "br"]}
+
+
+def _media_id(media: dict, info: dict, opts: dict) -> str:
+    """直接嗅探的媒體是哪一部：網址可能只差 token 卻是不同影片，因此也看頁面標題與解析後的實際來源
+    （只看會下載的來源；其他畫質換了伺服器不影響續傳）。"""
+    import copy
+
+    import yt_dlp
+
+    from .sites import media_key
+    title = media.get("page_title") or media.get("title") or ""   # page_title 不含多選時加上的畫質後綴
+    try:
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, **_format_opts(opts)}) as ydl:
+            picked = ydl.process_ie_result(copy.deepcopy(info), download=False)
+        sources = picked.get("requested_formats") or [picked]
+    except yt_dlp.utils.YoutubeDLError:   # 選不出格式時由下載步驟回報原因
+        sources = info.get("formats") or [info]
+    parts = [media_key(media["url"]), title, *sorted(media_key(f["url"]) for f in sources if f.get("url"))]
+    return hashlib.sha1("\n".join(parts).encode()).hexdigest()
+
+
 def main(argv: list[str]) -> int:
     if argv and argv[0] == "--version":
         import yt_dlp
@@ -114,7 +145,12 @@ def main(argv: list[str]) -> int:
             from .sites.sniff import capture_sniff
             capture = capture_sniff(url, rule, ready, cancel, _out, show)
         sub_mode = site_sub_mode(opts)
-        info = resolve(capture, cancel, _out, subtitle_only=(sub_mode == "only" and not job.get("analyze")))
+        info = resolve(capture, cancel, _out, subtitle_only=(sub_mode == "only" and not job.get("analyze")),
+                       audio_ok=opts.get("mode") == "audio" or bool(media))
+        if media and opts.get("mode") != "audio" and sub_mode != "only" and (
+                media.get("kind") == "音訊" or all(f.get("vcodec") == "none" for f in info.get("formats") or [info])):
+            opts = dict(opts, mode="audio", a_format="best")   # 沒有影像可封裝成影片
+            _out("[site] 這是純音訊，將保留原始音訊格式。")
         if job.get("analyze"):   # 只分析：列出畫質、字幕後結束，不下載
             fmts = [f for f in (info.get("formats") or [info]) if f.get("vcodec") != "none"]
             heights = sorted({f["height"] for f in fmts if f.get("height")}, reverse=True)
@@ -122,8 +158,11 @@ def main(argv: list[str]) -> int:
             _out("[analysis] " + json.dumps({"title": clean_title(info.get("title") or ""), "heights": heights,
                                              "subtitles": subs, "duration": info.get("duration")}, ensure_ascii=False))
             return 0
-        resume_key = f"{media.get('page_url')}|{media.get('title')}|{media.get('kind')}" if media else url
-        files = _download(info, capture, rule, opts, resume_key, name, cancel)
+        # 同一頁可能有多個同名媒體，必須以媒體網址區分（忽略會過期的 token，重新嗅探後仍能續傳）。
+        # 續傳鍵會寫進輸出資料夾的 job.json，媒體網址可能含授權參數，因此只留雜湊
+        resume_key = f"{media.get('page_url')}|{_media_id(media, info, opts)}|{media.get('kind')}" if media else url
+        # 直接嗅探的標題會隨選取方式改變（多選時加上畫質），暫存檔改用固定名稱才能接續
+        files = _download(info, capture, rule, opts, resume_key, name, cancel, tmp_name="media" if media else None)
         if files_out:
             Path(files_out).write_text("\n".join(str(f) for f in files), encoding="utf-8")
         return 0
@@ -142,24 +181,71 @@ def main(argv: list[str]) -> int:
             capture.session.close()
 
 
-def _download(info, capture, rule, opts, url, name, cancel) -> list[Path]:
+@contextlib.contextmanager
+def _claim_workdir(parent: Path, key: str):
+    """取得一個只有本程序使用的工作資料夾；同一鍵已有別的程序在用時改用「鍵-2」。
+
+    以作業系統的檔案鎖判斷，程序被強制結束時會自動解除，不影響下次續傳。"""
+    import msvcrt
+    jobs = [parent / (key if i == 1 else f"{key}-{i}") for i in range(1, 100)]
+    jobs.sort(key=lambda d: not (d / "job.json").exists())   # 優先接續未完成的（可能留在「鍵-2」）
+    for job in jobs:
+        lock = parent / f"{job.name}.lock"
+        for _ in range(20):
+            parent.mkdir(parents=True, exist_ok=True)
+            try:
+                f = open(lock, "a+b")
+                break
+            except FileNotFoundError:   # 另一個工作剛好把空的上層資料夾刪掉
+                continue
+            except OSError:
+                f = None
+                break
+        else:
+            f = None
+        if f is None:
+            continue
+        try:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            f.close()
+            continue
+        break
+    else:
+        raise RuntimeError("無法建立下載工作資料夾。")
+    try:
+        yield job
+    finally:
+        f.close()   # 關閉即解除鎖定
+        with contextlib.suppress(OSError):
+            lock.unlink()
+        with contextlib.suppress(OSError):
+            parent.rmdir()   # 空了就刪掉
+
+
+def _download(info, capture, rule, opts, url, name, cancel, tmp_name=None) -> list[Path]:
+    out_dir = Path(opts["out_dir"]).resolve()
+    # 續傳用的工作資料夾：同網址 + 同設定 → 同一個資料夾
+    key = (f"{url}|{opts['mode']}|{site_sub_mode(opts)}|{opts.get('v_quality')}|{opts.get('a_format')}"
+           f"|{opts.get('v_container')}")
+    with _claim_workdir(out_dir / ".univdl-parts", hashlib.sha1(key.encode()).hexdigest()[:12]) as job:
+        return _download_in(job, out_dir, info, capture, rule, opts, url, name, cancel, tmp_name)
+
+
+def _download_in(job: Path, out_dir: Path, info, capture, rule, opts, url, name, cancel, tmp_name=None) -> list[Path]:
     from .sites.browser import Logger, SessionYDL, check_cancel, set_cookies
     from .sites.media_repair import normalize_partial, verify_video
 
     ffmpeg = core.find_file("ffmpeg.exe")
     if not ffmpeg:
         raise RuntimeError("找不到 ffmpeg")
-    out_dir = Path(opts["out_dir"]).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
     audio = opts["mode"] == "audio"
     sub_mode = site_sub_mode(opts)
     want_subs = sub_mode in ("embed", "separate", "only") and not audio
     if sub_mode == "only" and not info.get("subtitles"):
         raise RuntimeError("沒有可獨立下載的字幕（可能是燒錄在畫面上）。")
 
-    # 續傳用的工作資料夾：同網址 + 同設定 → 同一個資料夾
-    key = f"{url}|{opts['mode']}|{sub_mode}|{opts.get('v_quality')}|{opts.get('a_format')}|{opts.get('v_container')}"
-    job = out_dir / ".univdl-parts" / hashlib.sha1(key.encode()).hexdigest()[:12]
     meta_file = job / "job.json"
     if meta_file.exists():
         _out("[site] 找到同一網址與設定的未完成下載，將從中斷處接續。")
@@ -198,13 +284,6 @@ def _download(info, capture, rule, opts, url, name, cancel) -> list[Path]:
         container = "mkv"   # 這類來源多為 H.264，webm 無法封裝
     if sub_mode == "embed" and info.get("subtitles"):
         container = "mkv"   # 與原版相同：MKV 內含可切換字幕軌，影片不重新壓縮
-    h = height_of(opts.get("v_quality"))
-    if audio:
-        fmt = "ba/b"
-    elif h:
-        fmt = f"bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"
-    else:
-        fmt = "bestvideo*+bestaudio/best"
     pps = []
     if audio:
         q = AUDIO_Q.get(opts.get("a_quality"), "0")
@@ -215,8 +294,8 @@ def _download(info, capture, rule, opts, url, name, cancel) -> list[Path]:
         if sub_mode == "embed":
             pps.append({"key": "FFmpegEmbedSubtitle", "already_have_subtitle": False})
     ydl_opts = {
-        "format": fmt, "format_sort": ["res", "br"], "ffmpeg_location": str(ffmpeg.parent),
-        "outtmpl": str(job / "%(title).100B [%(id).60B].%(ext)s"), "windowsfilenames": True,
+        **_format_opts(opts), "ffmpeg_location": str(ffmpeg.parent),
+        "outtmpl": str(job / f"{tmp_name or '%(title).100B [%(id).60B]'}.%(ext)s"), "windowsfilenames": True,
         "noplaylist": True, "logger": Logger(_out), "http_headers": capture.headers,
         "socket_timeout": 30, "retries": 5, "fragment_retries": 5, "continuedl": True,
         "progress_hooks": [hook], "skip_unavailable_fragments": False, "normalize_png_hls": png_fix,
@@ -250,19 +329,12 @@ def _download(info, capture, rule, opts, url, name, cancel) -> list[Path]:
         # 移到輸出資料夾，以自訂名稱或清理過的標題命名
         main_file = (media or produced)[0]
         stem = main_file.stem
+        if not media:   # 只有字幕：檔名是「片名.語言.vtt」，語言要保留在後綴裡
+            stem = stem.rsplit(".", 1)[0]
         base = safe_name(name) if name else safe_name(clean_title(info.get("title") or stem.rsplit(" [", 1)[0]))
-        moved = []
-        for p in sorted(produced, key=lambda x: x != main_file):
-            rest = p.name[len(stem):] if p.name.startswith(stem) else p.suffix
-            dst = _unique(out_dir / f"{base}{rest}")
-            shutil.move(str(p), dst)
-            moved.append(dst)
+        moved = _move_group(sorted(produced, key=lambda x: x != main_file), stem, out_dir, base)
         meta["completed"] = True
         shutil.rmtree(job, ignore_errors=True)
-        try:
-            (out_dir / ".univdl-parts").rmdir()   # 空了就刪掉
-        except OSError:
-            pass
         for m in moved:
             _out(f"[site] 已儲存：{m}")
         return moved
@@ -271,12 +343,21 @@ def _download(info, capture, rule, opts, url, name, cancel) -> list[Path]:
         raise
 
 
-def _unique(path: Path) -> Path:
-    if not path.exists():
-        return path
-    i = 2
+def _move_group(files: list[Path], stem: str, out_dir: Path, base: str) -> list[Path]:
+    """把影片與字幕以同一個名稱移到輸出資料夾。
+
+    工作資料夾與輸出在同一磁碟，Windows 的 rename 遇到同名會失敗而不是覆寫，
+    因此兩個工作同時完成同名檔案時也不會互相蓋掉。"""
     while True:
-        c = path.with_name(f"{path.stem} ({i}){path.suffix}")
-        if not c.exists():
-            return c
-        i += 1
+        targets = group_targets(files, stem, base, out_dir)
+        done: list[tuple[Path, Path]] = []
+        try:
+            for src, dst in zip(files, targets):
+                os.rename(src, dst)
+                done.append((src, dst))
+            return targets
+        except OSError as e:
+            for src, dst in reversed(done):   # 整組退回，避免影片與字幕編號不一致
+                os.rename(dst, src)
+            if not isinstance(e, FileExistsError):
+                raise

@@ -115,7 +115,7 @@ def loader_path() -> Path | None:
 def runtime_version() -> str | None:
     import winreg
     key = r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-    for root, k in ((winreg.HKEY_LOCAL_MACHINE, key), (winreg.HKEY_CURRENT_USER, key.replace(r"WOW6432Node\\", ""))):
+    for root, k in ((winreg.HKEY_LOCAL_MACHINE, key), (winreg.HKEY_CURRENT_USER, key.replace("WOW6432Node\\", ""))):
         try:
             with winreg.OpenKey(root, k) as h:
                 v = winreg.QueryValueEx(h, "pv")[0]

@@ -270,10 +270,14 @@ class Logger:
 
 
 def set_cookies(ydl, cookies):
+    # 瀏覽器中沒有前導點的網域代表「只限這個主機」；預設政策仍會送到子網域，需改用嚴格比對
+    policy = http.cookiejar.DefaultCookiePolicy
+    ydl.cookiejar.set_policy(policy(strict_ns_domain=policy.DomainStrictNonDomain))
     for c in cookies:
+        shared = c['domain'].startswith('.')
         ydl.cookiejar.set_cookie(http.cookiejar.Cookie(
-            0, c['name'], c['value'], None, False, c['domain'], True,
-            c['domain'].startswith('.'), c.get('path', '/'), True, c.get('secure', False),
+            0, c['name'], c['value'], None, False, c['domain'], shared,
+            shared, c.get('path') or '/', True, c.get('secure', False),
             int(c['expires']) if c.get('expires', -1) > 0 else None, False, None, None, {}))
 
 
@@ -283,7 +287,17 @@ def quality(info):
                 for f in formats if f.get('vcodec') != 'none' and not f.get('has_drm')), default=(0, 0, 0))
 
 
-def resolve(capture, cancel, log, subtitle_only=False):
+def _downloadable(f, audio_ok):
+    if f.get('has_drm'):
+        return False
+    return f.get('vcodec') != 'none' or (audio_ok and f.get('acodec') != 'none')
+
+
+def _rank(info):
+    return quality(info), max((f.get('abr') or f.get('tbr') or 0 for f in info.get('formats') or [info]), default=0)
+
+
+def resolve(capture, cancel, log, subtitle_only=False, audio_ok=False):
     if subtitle_only and capture.subtitles:
         return {'id': 'subtitles', 'title': capture.title or 'video', 'subtitles': capture.subtitles,
                 'url': next(iter(capture.subtitles.values()))[0]['url'], 'ext': 'vtt'}
@@ -297,14 +311,14 @@ def resolve(capture, cancel, log, subtitle_only=False):
                 info = ydl.extract_info(source, download=False)
                 if info and info.get('_type') not in ('playlist', 'multi_video'):
                     formats = info.get('formats') or [info]
-                    if any(f.get('vcodec') != 'none' and not f.get('has_drm') for f in formats):
+                    if any(_downloadable(f, audio_ok) for f in formats):
                         info['http_headers'] = capture.headers | headers | info.get('http_headers', {})
                         candidates.append(info)
         except yt_dlp.utils.DownloadError:
             log('一個來源無法解析，繼續檢查其他來源。')
     if not candidates:
         raise RuntimeError('未找到可下載的影片。播放器可能未提供 MP4、HLS 或 DASH 來源，或廣告尚未結束。')
-    best = max(candidates, key=quality)
+    best = max(candidates, key=_rank)
     best['title'] = capture.title or best.get('title') or 'video'
     subs = best.setdefault('subtitles', {})
     existing = {t['url'] for tracks in subs.values() for t in tracks if 'url' in t}

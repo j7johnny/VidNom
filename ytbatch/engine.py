@@ -5,17 +5,45 @@ import importlib.machinery
 import json
 import re
 import sys
-from urllib.parse import parse_qs, urlparse
+from pathlib import Path
+from urllib.parse import parse_qs, unquote_plus, urlparse
 
 from . import core
 
-URL_RE = re.compile(r"https?://[^\s<>\"'，、]+", re.I)
+URL_RE = re.compile(r"https?://(?:(?!(?<![\x00-\x7f])https?://)[^\s<>\"'，、])+", re.I)   # 緊接在中文或全形標點後的 http 是下一個網址
+_MARK = "。．！？；：…（）［］｛｝【】《》〈〉「」『』“”‘’"
+_FILE_NAME = (r"\.(?:mp4|m4v|mkv|webm|mov|avi|flv|f4v|wmv|asf|ts|mts|m2ts|mpe?g|vob|ogv|3gp|3g2|rm|rmvb|m3u8|mpd"
+              r"|mp3|m4a|m4b|mka|aac|ac3|flac|wav|ogg|oga|opus|weba|wma|aiff?|alac|amr"
+              r"|[sx]?html?|php|aspx?|jspx?|do|cgi)(?![A-Za-z0-9])")
+_MORE_URL = re.compile(rf"(?P<name>{_FILE_NAME})|(?P<near>(?<=[{_MARK}])[./?#&=_-](?=[\w%{_MARK}]))"
+                       r"|(?P<far>[/?#&](?=[\x21-\x7e]))|(?P<open>[（［｛【《〈「『“‘])|(?P<close>[）］｝】》〉」』”’])", re.I)
+_APOSTROPHE = re.compile(r"(?<=[A-Za-zÀ-ɏ])[‘’](?=[A-Za-zÀ-ɏ])")
+
+
+def _trim_prose(url: str) -> str:
+    """去掉黏在網址後面的中文敘述。
+
+    （已編碼的）網址不含全形標點，遇到就視為結束；但未編碼的中文路徑可能含有，所以標點後面若還有
+    檔名或網址結構（/影片（上）.mp4、/驚喜！/1、/【入門】第一章/play?id=1），就保留到那裡為止。
+    隔著文字的「/」「?」在括號裡多半是敘述（很好看/OK），不算。"""
+    u = _APOSTROPHE.sub("'", url)   # Let’s 的撇號不是引號（長度不變）
+    first = re.search(f"[{_MARK}]", u)
+    if not first:
+        return url
+    keep, depth = first.start(), 0
+    for m in _MORE_URL.finditer(u, keep):
+        if m["open"] or m["close"]:
+            depth += 1 if m["open"] else -1
+        elif not m["far"] or depth == 0:
+            keep = m.end()
+    end = re.compile(f"[{_MARK}]").search(u, keep)
+    return url[:end.start()] if end else url
 
 
 def extract_urls(text: str) -> list[str]:
     seen, out = set(), []
     for u in URL_RE.findall(text):
-        u = u.rstrip(").,;]")
+        u = _trim_prose(u).rstrip(").,;]")
         if u not in seen:
             seen.add(u)
             out.append(u)
@@ -47,10 +75,9 @@ def classify(url: str) -> tuple[str, str | None]:
 def strip_playlist(url: str) -> str:
     """只下載單支影片：去掉 list/index 參數。"""
     p = urlparse(url)
-    q = parse_qs(p.query)
-    for k in ("list", "index", "start_radio", "pp"):
-        q.pop(k, None)
-    query = "&".join(f"{k}={v[0]}" for k, v in q.items())
+    drop = ("list", "index", "start_radio", "pp")
+    # 直接過濾原始片段：其餘參數的編碼、順序與重複值都原封不動
+    query = "&".join(s for s in p.query.split("&") if s and unquote_plus(s.partition("=")[0]) not in drop)
     return p._replace(query=query).geturl()
 
 
@@ -124,6 +151,36 @@ def safe_name(name: str) -> str:
     return n[:180] or "untitled"
 
 
+SUB_EXT = (".vtt", ".srt", ".ass", ".ttml")
+_LANG_TAIL = re.compile(r"(.+)\.[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]+)*")
+
+
+def media_stem(path: Path) -> str:
+    """片名部分：字幕檔「片名.zh-TW.vtt」→「片名」；其他檔案就是去掉副檔名的名稱。"""
+    if path.suffix.lower() in SUB_EXT and (m := _LANG_TAIL.fullmatch(path.stem)):
+        return m[1]
+    return path.stem
+
+
+def group_targets(files: list[Path], stem: str, base: str, folder: Path) -> list[Path]:
+    """影片與字幕整組改名後的路徑：保留 stem 之後的部分（語言代碼與副檔名）。
+
+    任何一個名稱已被別的檔案使用，就整組改用「base (2)」，讓影片與字幕維持同名。"""
+    rests: list[str] = []
+    for i, f in enumerate(files):
+        rest = f.name[len(stem):] if f.name.startswith(stem) else f.suffix
+        if rest.lower() in (r.lower() for r in rests):
+            rest = f".{i}{rest}"
+        rests.append(rest)
+    n = 1
+    while True:
+        name = base if n == 1 else f"{base} ({n})"
+        targets = [folder / f"{name}{rest}" for rest in rests]
+        if all(t == f or not t.exists() for f, t in zip(files, targets)):
+            return targets
+        n += 1
+
+
 def build_args(opts: dict, url: str, playlist: bool, engine: str,
                name: str | None = None, files_out: str | None = None, media: dict | None = None,
                analyze: bool = False) -> list[str]:
@@ -136,7 +193,7 @@ def build_args(opts: dict, url: str, playlist: bool, engine: str,
     ydl = engine == "youtube-dl"
     out_dir = opts["out_dir"].rstrip("\\/")
     if name:
-        n = safe_name(name)
+        n = safe_name(name).replace("%", "%%")   # 自訂名稱裡的 % 不是輸出範本
         tpl = f"{n}/%(playlist_index)03d - %(title)s.%(ext)s" if playlist else f"{n}.%(ext)s"
     else:
         tpl = "%(playlist_title)s/%(playlist_index)03d - %(title)s.%(ext)s" if playlist else "%(title)s.%(ext)s"
@@ -150,7 +207,7 @@ def build_args(opts: dict, url: str, playlist: bool, engine: str,
     if ff:
         a += ["--ffmpeg-location", str(ff.parent)]
     if ydl:
-        a += ["-o", f"{out_dir}/{tpl}"]
+        a += ["-o", f"{out_dir.replace('%', '%%')}/{tpl}"]
     else:
         a += ["-P", out_dir, "-o", tpl]
 
