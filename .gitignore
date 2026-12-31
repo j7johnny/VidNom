@@ -16,3 +16,5 @@ android/local.properties
 *.jks
 *.keystore
 keystore.properties
+android/core/build/
+android/engine-full/build/

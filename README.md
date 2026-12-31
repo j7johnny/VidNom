@@ -3,6 +3,8 @@
 YT批次下載器 v1.2 與「javrate下載器」v0.2.1 合併而成的下一代工具：**單次＋批次下載**，支援 YouTube 等上千個網站、
 **Javrate / JavHDPorn / BestJavPorn**，以及可對任何網頁使用的**通用網頁嗅探**。
 
+這份說明是 Windows 版。Android 版「VidNom｜片片獸」見 [android/README.md](android/README.md)，APK 在 [Releases](https://github.com/j7johnny/VidNom/releases)。
+
 ## 使用方式
 
 - **單次**：在最上方貼上網址，按 Enter（或「⬇ 下載」）。輸入框空白時按下載會直接使用剪貼簿內容。
@@ -146,6 +148,6 @@ $D="$env:USERPROFILE\.univdl-build"; & "$D\stage\UniVDL\python\pythonw.exe" "$D\
 
 ## 後續方向
 
-1. **Android 版**（Kotlin + WebView 收集來源、前景服務下載、通知進度、SAF 選擇儲存位置），沿用 `rules.json`。
+1. **Android 版**：第一版已完成開發，見 [android/README.md](android/README.md)；沿用同一份 `rules.json`。
 2. **更萬用的嗅探基底**：v2.1 已有互動式嗅探瀏覽器與面板；後續可加入瀏覽器擴充功能（在你自己的 Edge / Chrome
    一鍵把目前分頁送進佇列）、嗅探結果的預覽縮圖、自動辨識多集影片頁面等。
