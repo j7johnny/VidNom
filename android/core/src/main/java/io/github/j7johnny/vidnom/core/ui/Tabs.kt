@@ -49,19 +49,36 @@ import kotlinx.coroutines.launch
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable fun LibraryScreen(ui: Ui) {
-    val p = LocalPal.current; val all by ui.kitchen.library.collectAsState(); var q by remember { mutableStateOf("") }; val l = all.filter { q.isBlank() || it.title.contains(q.trim(), true) || it.source.contains(q.trim(), true) }
-    LazyVerticalGrid(GridCells.Adaptive(150.dp), Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 0.dp, 16.dp, 24.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        item("head", { GridItemSpan(maxLineSpan) }) { Row(Modifier.fillMaxWidth().padding(4.dp, 16.dp, 4.dp, 0.dp), Arrangement.SpaceBetween, Alignment.CenterVertically) { Heading("片庫"); if (all.isNotEmpty()) Text("${all.size} 支，共 ${sizeText(all.sumOf { it.size })}", color = p.sub, fontSize = 14.sp) } }
-        if (all.isEmpty()) item("none", { GridItemSpan(maxLineSpan) }) { Column(Modifier.padding(top = 60.dp), horizontalAlignment = Alignment.CenterHorizontally) { Monster(Mood.HUNGRY, 130.dp); Heading("還沒有吃下任何影片", Modifier.padding(top = 14.dp), 22.sp); Text("下載完成的影片會出現在這裡。", color = p.sub) } }
-        else item("find", { GridItemSpan(maxLineSpan) }) { Box(Modifier.clip(RoundedCornerShape(24.dp)).background(p.card).padding(horizontal = 20.dp)) { Field(q, { q = it }, "搜尋名稱或來源", Modifier.fillMaxWidth(), ImeAction.Search, KeyboardType.Text) } }
-        items(l, { it.uri }) { v -> Column(Modifier.animateItem()) {
-            Box(Modifier.fillMaxWidth().height(108.dp).clip(RoundedCornerShape(18.dp)).tap("播放 ${v.title}") { ui.play(v.uri, v.mime) }) {
-                Thumb(v.page + v.title, rememberVideo(v.uri), Modifier.fillMaxSize())
-                if (v.seconds > 0) Text(clock(v.seconds), Modifier.align(Alignment.BottomEnd).padding(8.dp).clip(RoundedCornerShape(8.dp)).background(Cocoa).padding(horizontal = 8.dp, vertical = 1.dp), color = Cream, fontSize = 13.sp) }
-            Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) { Column(Modifier.weight(1f)) { Text(v.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis); Text("${v.label}，${sizeText(v.size)}", color = p.sub, fontSize = 14.sp, maxLines = 1) }
-                IconBtn(Icons.More, "更多：${v.title}", Modifier.offset(x = 8.dp)) { ui.sheet = Sheet.Item(v) } } } }
-        if (all.isNotEmpty() && l.isEmpty()) item("miss", { GridItemSpan(maxLineSpan) }) { Text("找不到「$q」", Modifier.padding(32.dp), color = p.sub, textAlign = TextAlign.Center) }
+    val p = LocalPal.current; val all by ui.kitchen.library.collectAsState(); val moving by ui.kitchen.transfer.collectAsState(); var q by remember { mutableStateOf("") }; val l = all.filter { q.isBlank() || it.title.contains(q.trim(), true) || it.source.contains(q.trim(), true) }
+    var on by remember { mutableStateOf<Set<String>?>(null) }   // null：沒有在選取
+    val picks = all.filter { it.uri in on.orEmpty() }; fun flip(u: String) { on = on.orEmpty().let { if (u in it) it - u else it + u } }
+    androidx.activity.compose.BackHandler(on != null) { on = null }
+    Column(Modifier.fillMaxSize()) {
+        LazyVerticalGrid(GridCells.Adaptive(150.dp), Modifier.weight(1f), contentPadding = PaddingValues(16.dp, 0.dp, 16.dp, 24.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            item("head", { GridItemSpan(maxLineSpan) }) { Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(4.dp, 16.dp, 0.dp, 0.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) { Heading(if (on == null) "片庫" else "已選 ${picks.size} 支"); val c = if (on == null) all else picks; if (c.isNotEmpty()) Text((if (on == null) "${all.size} 支，" else "") + "共 ${sizeText(c.sumOf { it.size })}", color = p.sub, fontSize = 14.sp) }
+                if (on != null) LinkButton(if (l.all { it.uri in on.orEmpty() }) "全不選" else "全選") { on = if (l.all { it.uri in on.orEmpty() }) emptySet() else on.orEmpty() + l.map { it.uri } }
+                if (all.isNotEmpty()) LinkButton(if (on == null) "選取" else "取消") { on = if (on == null) emptySet() else null } } }
+            moving?.let { t -> item("moving", { GridItemSpan(maxLineSpan) }) { Column(Modifier.clip(RoundedCornerShape(22.dp)).background(p.peach).padding(16.dp, 10.dp, 8.dp, 12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) { Column(Modifier.weight(1f)) { Text("${t.label}，${t.pct}%", fontWeight = FontWeight.Bold); Text(t.name, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }; LinkButton("停止") { ui.kitchen.cancelTransfer() } }
+                LinearProgressIndicator({ t.pct / 100f }, Modifier.fillMaxWidth().padding(end = 8.dp), color = Orange, trackColor = p.bg) } } }
+            if (all.isEmpty()) item("none", { GridItemSpan(maxLineSpan) }) { Column(Modifier.padding(top = 60.dp), horizontalAlignment = Alignment.CenterHorizontally) { Monster(Mood.HUNGRY, 130.dp); Heading("還沒有吃下任何影片", Modifier.padding(top = 14.dp), 22.sp); Text("下載完成的影片會出現在這裡。", color = p.sub) } }
+            else item("find", { GridItemSpan(maxLineSpan) }) { Box(Modifier.clip(RoundedCornerShape(24.dp)).background(p.card).padding(horizontal = 20.dp)) { Field(q, { q = it }, "搜尋名稱或來源", Modifier.fillMaxWidth(), ImeAction.Search, KeyboardType.Text) } }
+            items(l, { it.uri }) { v -> val yes = v.uri in on.orEmpty(); Column(Modifier.animateItem()) {
+                Box(Modifier.fillMaxWidth().height(108.dp).clip(RoundedCornerShape(18.dp)).border(3.dp, if (yes) Orange else Color.Transparent, RoundedCornerShape(18.dp))
+                    .combinedClickable(onClickLabel = if (on == null) "播放 ${v.title}" else "選取 ${v.title}", onLongClickLabel = "選取", onLongClick = { flip(v.uri) }) { if (on == null) ui.play(v.uri, v.mime) else flip(v.uri) }.semantics { if (on != null) selected = yes }) {
+                    Thumb(v.page + v.title, rememberVideo(v.uri), Modifier.fillMaxSize())
+                    if (on != null) Box(Modifier.padding(8.dp).clip(RoundedCornerShape(9.dp)).background(p.bg)) { Tick(yes) }
+                    if (v.seconds > 0) Text(clock(v.seconds), Modifier.align(Alignment.BottomEnd).padding(8.dp).clip(RoundedCornerShape(8.dp)).background(Cocoa).padding(horizontal = 8.dp, vertical = 1.dp), color = Cream, fontSize = 13.sp) }
+                Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) { Column(Modifier.weight(1f)) { Text(v.title, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis); Text("${v.label}，${sizeText(v.size)}", color = p.sub, fontSize = 14.sp, maxLines = 1) }
+                    if (on == null) IconBtn(Icons.More, "更多：${v.title}", Modifier.offset(x = 8.dp)) { ui.sheet = Sheet.Item(v) } } } }
+            if (all.isNotEmpty() && l.isEmpty()) item("miss", { GridItemSpan(maxLineSpan) }) { Text("找不到「$q」", Modifier.padding(32.dp), color = p.sub, textAlign = TextAlign.Center) }
+        }
+        if (on != null) Column(Modifier.fillMaxWidth().background(p.card).padding(16.dp, 10.dp)) {
+            Text("字幕檔會跟著影片一起走", Modifier.padding(bottom = 8.dp), color = p.sub, fontSize = 14.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) { listOf("匯出" to false, "移動" to true).forEach { (t, m) -> BigButton(t, Modifier.weight(1f), picks.isNotEmpty(), 52.dp) { ui.carry(picks, m); on = null } } } }
     }
 }
 /** 影片檔的縮圖。 */

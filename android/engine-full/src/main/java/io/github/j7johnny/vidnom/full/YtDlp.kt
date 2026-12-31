@@ -6,6 +6,7 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLException
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import io.github.j7johnny.vidnom.core.*
+import io.github.j7johnny.vidnom.core.hls.KEEP_TIME
 import io.github.j7johnny.vidnom.core.engine.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
@@ -166,6 +167,8 @@ class FfmpegPacker(private val app: Context, private val yt: YtDlp) : Packer {
     override suspend fun pack(video: File, audio: File?, subs: List<Pair<File, String>>, out: File, log: (String) -> Unit) {
         val inputs = listOfNotNull(video, audio)
         ffmpeg(buildList {
+            // 中間有缺段時照原本的時間播，不要自動往前擠
+            if (inputs.any { it.extension == "m3u8" && KEEP_TIME in it.readText() }) addAll(listOf("-dts_delta_threshold", "1000000"))
             inputs.forEach { if (it.extension == "m3u8") addAll(listOf("-allowed_extensions", "ALL", "-protocol_whitelist", "file,crypto,data")); add("-i"); add(it.path) }
             subs.forEach { (f, _) -> add("-i"); add(f.path) }
             addAll(listOf("-map", "0:v:0?", "-map", if (audio != null) "1:a:0?" else "0:a:0?"))

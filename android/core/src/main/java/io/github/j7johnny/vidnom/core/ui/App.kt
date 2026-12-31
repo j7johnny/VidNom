@@ -45,7 +45,7 @@ enum class Tab(val label: String) { HOME("下載"), SNIFF("嗅探"), LIB("片庫
 
 /** 目前打開的面板。 */
 sealed interface Sheet {
-    data class Add(val links: List<Link>) : Sheet
+    data class Add(val links: List<Link>, val job: Job? = null) : Sheet
     data object Found : Sheet
     data class Detail(val id: Long) : Sheet
     data class Log(val id: Long) : Sheet
@@ -104,6 +104,10 @@ class Ui(private val act: MainActivity, val kitchen: Kitchen) {
     fun share(uri: String, mime: String) = launch(Notes.share(uri, mime))
     private fun launch(i: Intent) = try { act.startActivity(i) } catch (e: Exception) { say("手機上沒有可以開啟這個檔案的 App") }
     fun pickFolder() = act.pick.launch(null)
+    /** 選資料夾，把影片和字幕一起匯出或移動過去。 */
+    fun carry(l: List<LibItem>, move: Boolean) { if (l.isEmpty()) return; if (kitchen.transfer.value != null) { say("還有檔案正在搬，等它結束再試"); return }
+        sheet = null; act.askNotes(); MainActivity.cargo = l to move; say(if (move) "選要移動到哪個資料夾" else "選要匯出到哪個資料夾"); try { act.dest.launch(null) } catch (e: Exception) { say("這支手機沒有可以選資料夾的 App") } }
+    fun redo(j: Job) { sheet = Sheet.Add(listOf(Link(j.url, j.url.host(), j.source)), j) }
 }
 fun String.host() = runCatching { Uri.parse(this).host }.getOrNull().orEmpty()
 
@@ -113,6 +117,9 @@ class MainActivity : ComponentActivity() {
     internal val pick = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u -> if (u != null) {
         contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
         val name = DocumentsContract.getTreeDocumentId(u).substringAfterLast(':').ifEmpty { "手機儲存空間" }; kitchen.set { it.copy(folder = u.toString(), folderName = name) } } }
+    internal val dest = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u -> val c = cargo; cargo = null; if (u != null && c != null) {
+        contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)   // 移動後還要從這裡播放
+        kitchen.transfer(c.first, u, DocumentsContract.getTreeDocumentId(u).substringAfterLast(':').ifEmpty { "手機儲存空間" }, c.second) } }
     private var asked = false
     fun askNotes() { if (Build.VERSION.SDK_INT >= 33 && !asked && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) { asked = true; notes.launch(Manifest.permission.POST_NOTIFICATIONS) } }
 
@@ -133,13 +140,14 @@ class MainActivity : ComponentActivity() {
     override fun onStop() { ui.browser.show(false); super.onStop() }
     override fun onWindowFocusChanged(has: Boolean) { super.onWindowFocusChanged(has); if (has) ui.peek() }   // Android 10 起取得焦點後才能讀剪貼簿
     override fun onDestroy() { ui.browser.close(); super.onDestroy() }
-    companion object { const val SNIFF = "sniff"; const val FORMAT = "format" }
+    companion object { /** 等使用者選好資料夾。 */ internal var cargo: Pair<List<LibItem>, Boolean>? = null; const val SNIFF = "sniff"; const val FORMAT = "format" }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable fun AppScreen(ui: Ui) {
     val p = LocalPal.current; val k = ui.kitchen
     LaunchedEffect(ui.tab) { ui.browser.show(ui.tab == Tab.SNIFF) }
+    LaunchedEffect(Unit) { k.said.collect { ui.say(it) } }
     BackHandler(ui.tab != Tab.HOME) { if (ui.tab != Tab.SNIFF || !ui.browser.back()) ui.tab = Tab.HOME }
     Scaffold(containerColor = p.bg, contentWindowInsets = WindowInsets(0), snackbarHost = { SnackbarHost(ui.snack) }, bottomBar = { if (!WindowInsets.isImeVisibleCompat()) NavBar(ui) }) { pad ->
         Box(Modifier.padding(pad).fillMaxSize().statusBarsPadding().displayCutoutPadding().imePadding().wrapContentWidth().widthIn(max = if (ui.tab == Tab.SNIFF) 2000.dp else 640.dp)) {
@@ -148,7 +156,7 @@ class MainActivity : ComponentActivity() {
         ModalBottomSheet({ ui.sheet = null }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = p.bg, contentColor = p.ink, scrimColor = androidx.compose.ui.graphics.Color(0x8F241812),
             shape = RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp), dragHandle = { Box(Modifier.padding(vertical = 10.dp).size(44.dp, 5.dp).clip(RoundedCornerShape(3.dp)).background(p.line)) }) {
             Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 16.dp)) {
-                when (s) { is Sheet.Add -> AddSheet(ui, s.links); Sheet.Found -> FoundSheet(ui); is Sheet.Detail -> DetailSheet(ui, s.id); is Sheet.Log -> LogSheet(ui, s.id); is Sheet.Lists -> ListSheet(ui, s.link, s.choice); is Sheet.Item -> ItemSheet(ui, s.item) } } }
+                when (s) { is Sheet.Add -> AddSheet(ui, s.links, s.job); Sheet.Found -> FoundSheet(ui); is Sheet.Detail -> DetailSheet(ui, s.id); is Sheet.Log -> LogSheet(ui, s.id); is Sheet.Lists -> ListSheet(ui, s.link, s.choice); is Sheet.Item -> ItemSheet(ui, s.item) } } }
     }
     ui.ask?.let { a -> AlertDialog({ ui.ask = null }, containerColor = p.bg, title = { Text("現在用的是行動數據", fontSize = 20.sp) }, text = { Text("影片可能會用掉不少流量。") },
         confirmButton = { TextButton({ ui.ask = null; a.go(false) }) { Text("等 Wi-Fi 再吃") } }, dismissButton = { TextButton({ ui.ask = null; a.go(true) }) { Text("現在就吃") } }) }

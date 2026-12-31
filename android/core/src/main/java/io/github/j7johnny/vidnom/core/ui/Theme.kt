@@ -51,6 +51,7 @@ object Icons {
     val Nose = of("M10.5 4 A6.5 6.5 0 1 0 10.5 17 A6.5 6.5 0 1 0 10.5 4 M15.5 15.5 L21 21"); val Lib = of("M4 5 H20 V19 H4 Z M10 9 L15 12 L10 15 Z")
     val Gear = of("M4 7 H13 M19 7 H20 M16 4.5 V9.5 M4 17 H6 M12 17 H20 M9 14.5 V19.5"); val Pen = of("M5 19 L6 15 L16 5 L19 8 L9 18 Z")
     val Globe = of("M12 3 A9 9 0 1 0 12 21 A9 9 0 1 0 12 3 M3 12 H21 M12 3 C8 8 8 16 12 21 C16 16 16 8 12 3"); val Log = of("M6 4 H18 V20 H6 Z M9 9 H15 M9 13 H15")
+    val Out = of("M12 4 V14 M8 10 L12 14 L16 10 M5 15 V20 H19 V15"); val Folder = of("M4 7 V19 H20 V9 H12 L10 6 H4 Z M9 14 H15 M13 12 L15 14 L13 16")
     val Bin = of("M5 7 H19 M9 7 V4 H15 V7 M7 7 L8 20 H16 L17 7"); val Share = of("M12 15 V4 M8 8 L12 4 L16 8 M5 13 V20 H19 V13"); val Back = of("M15 5 L8 12 L15 19")
     val Check = of("M5 12.5 L10 17.5 L19 7"); val More = of("M12 5.5 V5.6 M12 12 V12.1 M12 18.5 V18.6"); val Close = of("M6 6 L18 18 M18 6 L6 18")
 }

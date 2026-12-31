@@ -52,6 +52,14 @@ class H(http.server.SimpleHTTPRequestHandler):
         if p == "/dead.m3u8": return self.send(re.sub(rb"\d+\.ts", b"/stub.webp", (ROOT / "png/720/i.m3u8").read_bytes()), "application/x-mpegurl")
         if p == "/stub.webp": return self.send(b"RIFF@\0\0\0WEBPVP8X" + bytes(56), "image/webp")
         if p == "/half.m3u8": return self.send(b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2,RESOLUTION=1280x720\n/dead.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=640x360\n/png/360/i.m3u8\n", "application/x-mpegurl")
+        if p in ("/patch.m3u8", "/hole.m3u8", "/flaky.m3u8"):   # 只壞幾段：可以用 360p 補、兩種都沒有、過一會自己恢復
+            return self.send(b"".join([b"#EXTM3U\n"] + [b"#EXT-X-STREAM-INF:BANDWIDTH=%d,RESOLUTION=%dx%d\n/part/%s/%d.m3u8\n" % (h, h * 16 // 9, h, p[1:-5].encode(), h) for h in (720, 360)]), "application/x-mpegurl")
+        if p.startswith("/part/"):
+            _, _, kind, h = p[:-5].split("/"); bad = {"patch": (7, 12), "hole": (7,), "flaky": ()}[kind] if h == "720" or kind != "patch" else ()
+            return self.send(re.sub(r"(\d+)\.ts", lambda m: "/stub.webp" if int(m[1]) in bad else f"/png/{h}/{m[0]}" if kind != "flaky" or int(m[1]) not in (3, 5, 7, 12) else f"/flaky/{h}/{m[0]}", (ROOT / f"png/{h}/i.m3u8").read_text()).encode(), "application/x-mpegurl")
+        if p.startswith("/flaky/"):   # 圖床暫時轉檔成小圖：前兩次拿到圖片，之後恢復
+            STATE[p] = STATE.get(p, 0) + 1
+            return self.send(b"RIFF@\0\0\0WEBPVP8X" + bytes(56), "image/webp") if STATE[p] % 3 else self.send((ROOT / ("png/" + p[7:])).read_bytes(), "image/bmp")
         if p == "/gone.m3u8": return self.send(b"no", code=403)
         if p == "/refused": return self.send(page("被拒絕的影片", "<video></video><script>fetch('/gone.m3u8')</script>"))
         if p == "/uploading": return self.send(page("還沒上傳的影片", "<iframe src='/note' style='width:300px;height:200px'></iframe>"))

@@ -1,6 +1,7 @@
 package io.github.j7johnny.vidnom.core
 
 import io.github.j7johnny.vidnom.core.hls.*
+import io.github.j7johnny.vidnom.core.store.SubNames
 import io.github.j7johnny.vidnom.core.link.*
 import io.github.j7johnny.vidnom.core.web.*
 import kotlinx.coroutines.runBlocking
@@ -83,6 +84,21 @@ b.ts
         assertArrayEquals(ts, TsFix.strip(png + ts)); assertArrayEquals(ts, TsFix.strip(ts))
         assertThrows(IllegalArgumentException::class.java) { TsFix.strip(png + ByteArray(188)) }
         assertThrows(IllegalArgumentException::class.java) { TsFix.strip(png) }
+    }
+
+    @Test fun 字幕檔名跟著影片() {
+        assertTrue(SubNames.belongs("片.mp4", "片.zh-TW.srt")); assertTrue(SubNames.belongs("片 (1).mp4", "片.zh (1).srt")); assertTrue(SubNames.belongs("片 (1).mp4", "片 (1).zh.srt"))
+        assertFalse(SubNames.belongs("片.mp4", "片 2.zh.srt")); assertFalse(SubNames.belongs("片.mp4", "片.zh (1).srt")); assertFalse(SubNames.belongs("片 (2).mp4", "片.zh (1).srt"))
+        assertEquals(listOf("片.mp4", "片.zh.srt", "片.en.srt"), SubNames.fresh("片.mp4", listOf("zh", "en"), setOf("別的.mp4")))
+        assertEquals(listOf("片 (1).mp4", "片 (1).zh.srt"), SubNames.fresh("片.mp4", listOf("zh"), setOf("片.ZH.srt")))
+        assertEquals(listOf("片.mp4", "片.zh.srt", "片.zh-2.srt"), SubNames.fresh("片.mp4", listOf("zh", "zh"), emptySet()))
+    }
+
+    @Test fun 補段與缺段的說明() {
+        val l = Playlist(List(728) { Segment("u$it", 10.0, it.toLong(), null, null, null, false) }, false, false)
+        assertEquals("", Repairs(emptyMap(), emptyList(), l).say())
+        assertEquals("來源有 10 段拿不到，已用 720p 補上（共 1 分 40 秒）", Repairs((1..10).associateWith { 720 }, emptyList(), l).say())
+        assertEquals("來源少了 30 秒，播到 0:20、1:06:40 畫面會停住", Repairs(emptyMap(), listOf(2, 400, 401), l).say())
     }
 
     @Test fun 佔位圖和網頁不算影片() {

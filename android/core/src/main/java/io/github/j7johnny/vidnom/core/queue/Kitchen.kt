@@ -24,7 +24,7 @@ import kotlinx.coroutines.Job as Task
 /** 下載佇列。所有畫面、通知、服務都只看這裡的狀態。 */
 class Kitchen(private val app: Context, val edition: Edition) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val store = Store(app); private val exporter = Exporter(app)
+    private val store = Store(app); private val exporter = Exporter(app); private val mover = Mover(app, exporter)
     private val player = HiddenPlayer(app, edition.rules); private val stage = Semaphore(2)   // 背景網頁最多同時開兩個
     private val running = HashMap<Long, Task>(); private var opened = false
 
@@ -51,7 +51,7 @@ class Kitchen(private val app: Context, val edition: Edition) {
         scope.launch { _jobs.drop(1).conflate().collect { persist(); delay(1500) } }
         // 進度可以晚點存，狀態一變就要存，否則剛吃完就被系統關掉會重吃一次
         scope.launch { _jobs.map { l -> l.map { Triple(it.id, it.state, it.custom) } }.distinctUntilChanged().drop(1).collect { persist() } }
-        scope.launch(Dispatchers.IO) { val gone = _library.value.filterNot { exporter.exists(it.uri) }.toSet(); if (gone.isNotEmpty()) setLibrary { l -> l.filterNot { it in gone } }
+        scope.launch(Dispatchers.IO) { val gone = _library.value.filter { exporter.gone(it.uri) }.toSet(); if (gone.isNotEmpty()) setLibrary { l -> l.filterNot { it in gone } }
             val ids = _jobs.value.map { "${it.id}" }.toSet(); store.parts.listFiles()?.filter { it.name !in ids }?.forEach { it.deleteRecursively() } }
     }
     private fun moved(n: Net) { if (n == net) return; net = n; if (n.online) _jobs.value.filter { it.state.active && !allowed(it) }.forEach { stop(it.id, JobState.WAIT) }; pump() }
@@ -75,7 +75,9 @@ class Kitchen(private val app: Context, val edition: Edition) {
     }
     fun pause(id: Long) = stop(id, JobState.PAUSE)
     fun pauseAll(note: String = "") { _jobs.value.filter { it.state.active || it.state == JobState.WAIT }.forEach { stop(it.id, JobState.PAUSE, note) } }
-    fun resume(id: Long, cellular: Boolean = false) { edit(id) { if (it.state.active || it.state == JobState.DONE) it else it.copy(state = JobState.WAIT, note = "", trySniff = false, cellular = it.cellular || cellular) }; opened = true; pump() }
+    fun resume(id: Long, cellular: Boolean = false) { edit(id) { if (it.state.active || it.state == JobState.DONE) it else it.copy(state = JobState.WAIT, note = "", trySniff = false, short = 0, cellular = it.cellular || cellular) }; opened = true; pump() }
+    /** 缺幾段也沒關係，把手上有的先存成影片。 */
+    fun settle(id: Long) { edit(id) { it.copy(loose = true) }; resume(id) }
     fun rename(id: Long, name: String) = edit(id) { it.copy(custom = name.trim().ifEmpty { null }) }
     fun remove(id: Long) { val t = synchronized(running) { running.remove(id) }; _jobs.update { l -> l.filterNot { it.id == id } }; scope.launch(Dispatchers.IO) { t?.cancelAndJoin(); store.forget(id) }; pump() }
     fun clearDone() { val ids = _jobs.value.filter { it.state == JobState.DONE }.map { it.id }; _jobs.update { l -> l.filterNot { it.id in ids } }; scope.launch(Dispatchers.IO) { ids.forEach(store::forget) } }
@@ -83,15 +85,66 @@ class Kitchen(private val app: Context, val edition: Edition) {
     fun verified(host: String) = _jobs.value.filter { it.state == JobState.VERIFY && it.url.toHttpUrlOrNull()?.host?.removePrefix("www.") == host.removePrefix("www.") }.onEach { resume(it.id) }.size
     fun log(id: Long) = store.readLog(id)
     fun set(f: (Settings) -> Settings) { _settings.update(f); store.save(_settings.value); pump() }
-    fun forget(item: LibItem, file: Boolean) { setLibrary { l -> l - item }; if (file) scope.launch(Dispatchers.IO) { exporter.delete(item.uri) } }
+    fun forget(item: LibItem, file: Boolean) { setLibrary { l -> l - item }; if (file) scope.launch(Dispatchers.IO) { val s = mover.subs(item); exporter.delete(item.uri); s.forEach { exporter.delete(it) } } }
+
+    /** 換個格式（或同樣格式）重新試。格式變了，之前吃到一半的就用不上。 */
+    fun redo(id: Long, choice: Choice, name: String?) { scope.launch(Dispatchers.IO) {
+        synchronized(running) { stopping[id] }?.join(); val j = _jobs.value.firstOrNull { it.id == id } ?: return@launch; if (j.state.active || j.state == JobState.DONE) return@launch
+        val same = j.choice.kind == choice.kind && j.choice.height == choice.height && j.choice.audio == choice.audio
+        if (!same) store.work(id).deleteRecursively()
+        edit(id) { it.copy(choice = choice, custom = name?.trim()?.ifEmpty { null }, state = JobState.WAIT, note = "", trySniff = false, short = 0, loose = false, height = 0, pct = if (same) it.pct else 0f, done = if (same) it.done else 0, total = if (same) it.total else 0) }
+        opened = true; pump() } }
+    fun retryAll() = _jobs.value.filter { it.state == JobState.FAIL }.forEach { resume(it.id) }
+
+    // ------------------------------------------------------------ 匯出與移動
+    private val _transfer = MutableStateFlow<Transfer?>(null); val transfer = _transfer.asStateFlow()
+    /** 匯出或移動結束時的一句話。 */
+    private val _said = MutableSharedFlow<String>(replay = 0, extraBufferCapacity = 4); val said = _said.asSharedFlow()
+    private var carrying: Task? = null
+    fun cancelTransfer() { carrying?.cancel() }
+    fun subsOf(v: LibItem) = mover.subs(v)
+    /** 影片和字幕一起複製到資料夾；移動的話，確認新檔完整才刪掉原檔。 */
+    fun transfer(items: List<LibItem>, tree: android.net.Uri, where: String, move: Boolean) {
+        if (items.isEmpty()) return
+        if (_transfer.value != null) { _said.tryEmit("還有檔案正在搬，等它結束再試"); return }
+        val verb = if (move) "移動" else "匯出"; _transfer.value = Transfer(move, 1, items.size, items[0].title, 0)
+        carrying = scope.launch(Dispatchers.IO) {
+            var ok = 0; var texts = 0; var same = 0; var left = 0; val bad = mutableListOf<String>()
+            try {
+                items.forEachIndexed { i, v ->
+                    if (mover.inside(v, tree)) { same++; return@forEachIndexed }
+                    var done = 0L; fun show() { _transfer.value = Transfer(move, i + 1, items.size, v.title, if (v.size > 0) (done * 100 / v.size).toInt().coerceIn(0, 100) else 0) }; show()
+                    try {
+                        val subs = mover.subs(v); var shown = 0L; val new = mover.copy(v, subs, tree) { n -> done += n; if (done - shown > 4_000_000) { shown = done; show() } }
+                        if (move) withContext(NonCancellable) {   // 先記住新位置再刪舊檔，中途被關掉也不會找不到
+                            setLibrary { l -> l.map { if (it.uri == v.uri) new else it } }
+                            val to = (listOf(v.uri) + subs).zip(listOf(new.uri) + new.subs.orEmpty()).toMap(); _jobs.update { l -> l.map { j -> if (j.outputs.any { it in to }) j.copy(outputs = j.outputs.map { to[it] ?: it }) else j } }; persist()
+                            left += (listOf(v.uri) + subs).count { !exporter.delete(it) }
+                        }
+                        ok++; texts += subs.size
+                    } catch (e: Trouble) { bad += e.message!! }
+                }
+                _said.emit(listOfNotNull(
+                    if (ok > 0) "已$verb $ok 支影片${if (texts > 0) "和 $texts 個字幕檔" else ""}到「$where」" else null,
+                    if (same > 0) "$same 支本來就在這個資料夾" else null, if (bad.isNotEmpty()) "${bad.size} 支沒有成功：${bad[0]}" else null, if (left > 0) "$left 個原檔刪不掉" else null).joinToString("；"))
+            } catch (e: CancellationException) { _said.tryEmit("已停止$verb，完成了 $ok 支"); throw e }
+            finally { _transfer.value = null }
+        }
+        onBusy()
+    }
     private fun persist() = synchronized(store) { store.save(_jobs.value) }
     private fun setLibrary(f: (List<LibItem>) -> List<LibItem>) { _library.update(f); store.saveLibrary(_library.value) }
 
     /** 加入前先看有哪些畫質與字幕。 */
+    suspend fun probe(j: Job): Probe {
+        val m = j.media ?: return probe(j.url); return Probe(j.name, j.seconds, j.thumb, heights(m.url, m.type, m.headers), 0, m.subs.map { it.lang }.distinct())
+    }
+    private suspend fun heights(url: String, type: MediaType, headers: Map<String, String>): Map<Int, Long> { val t = if (type == MediaType.HLS) Http.text(url, headers) else ""
+        return if (Hls.isMaster(t)) Hls.master(t, url).variants.filter { it.height > 0 }.associate { it.height to 0L } else emptyMap() }
     suspend fun probe(url: String): Probe {
         val rule = edition.rules.of(url.toHttpUrlOrNull()?.host.orEmpty())
         if (rule != null) return peek(url, rule).task.await().let { c -> Probe(c.title, c.best.seconds, null, c.best.heights.associateWith { 0L }, 0, c.subs.map { it.lang }.distinct()) }
-        if (Classify.media(url) != null) return Probe(url.toHttpUrlOrNull()?.pathSegments?.lastOrNull()?.substringBeforeLast('.').orEmpty(), 0.0, null, emptyMap(), 0, emptyList())
+        Classify.media(url)?.let { return Probe(url.toHttpUrlOrNull()?.pathSegments?.lastOrNull()?.substringBeforeLast('.').orEmpty(), 0.0, null, heights(url, it, emptyMap()), 0, emptyList()) }
         return engine().probe(url)
     }
     /** 一次背景解析。改格式時先看過的結果，開吃後直接接著用，不必再打開一次網頁。 */
@@ -155,17 +208,18 @@ class Kitchen(private val app: Context, val edition: Edition) {
             log("── 開始：${j.url}（${j.choice.label}）")
             val made = cook(j, store.work(id), log, ::mine)
             currentCoroutineContext().ensureActive()
-            mine { it.copy(state = JobState.DONE, pct = 100f, speed = 0, note = "", outputs = made) }
+            mine { it.copy(state = JobState.DONE, pct = 100f, speed = 0, note = remarks.remove(id).orEmpty(), outputs = made) }
             log("完成"); store.work(id).deleteRecursively()
         } catch (e: CancellationException) { log("已停下，進度保留"); throw e }
         catch (e: Throwable) {
             log("停止：${e.message}\n${Log.getStackTraceString(e).take(3000)}")
             val say = when (e) { is Trouble -> e.message!!
-                is DeadSource -> { log("拿到的不是影片：${e.what}"); "來源的影片檔已經被移除，只剩空殼。換一支或換個網站試試" }
+                is DeadSource -> "圖床現在給的是小圖片，不是影片。有時過一陣子會恢復，晚點再試；一直這樣就換一支"
+                is Gaps -> "還差 ${e.count} 段（約 ${Math.round(e.seconds)} 秒）來源暫時給不出來。晚點再補就好，已經吃下去的都還在"
                 is HttpError -> if (e.code == 403 || e.code == 401) "網站拒絕了，可能要重新打開網頁" else if (e.code == 404 || e.code == 410) "影片網址失效了，請重新打開網頁" else "網站暫時出錯（${e.code}），稍後再試"
                 is IOException -> if ("ENOSPC" in e.message.orEmpty()) "手機空間不足" else "網路斷了，已經吃下去的都還在"
                 else -> "出了點問題：${e.javaClass.simpleName}" }
-            mine { it.copy(state = if (e is NeedVerify) JobState.VERIFY else JobState.FAIL, speed = 0, note = say, trySniff = e is Trouble && e.trySniff || e is HttpError) }
+            mine { it.copy(state = if (e is NeedVerify) JobState.VERIFY else JobState.FAIL, speed = 0, note = say, short = (e as? Gaps)?.count ?: 0, trySniff = e is Trouble && e.trySniff || e is HttpError) }
         } finally {
             if (me?.isActive == true) {
                 synchronized(running) { if (running[id] === me) running.remove(id) }
@@ -174,12 +228,22 @@ class Kitchen(private val app: Context, val edition: Edition) {
         }
     }
 
+    /** 吃完後要告訴使用者的事，例如哪幾段是用其他畫質補的。 */
+    private val remarks = java.util.concurrent.ConcurrentHashMap<Long, String>()
+
     // ------------------------------------------------------------ 下載一支影片
     private suspend fun cook(j: Job, dir: File, log: (String) -> Unit, set: ((Job) -> Job) -> Unit): List<String> {
         val rule = if (j.media == null) edition.rules.of(j.url.toHttpUrlOrNull()?.host.orEmpty()) else null
         if (edition.recognizer.isBlocked(j.url)) throw Trouble("這個版本不支援這個網站")
         var title = j.title; var page = j.url
         val type = Classify.media(j.url)
+        // 上次已經包好，只是沒存成功：直接存，不必重新下載
+        val packed = File(dir, "packed")
+        if (packed.exists()) { val t = packed.readText()
+            if (t.substringBefore('\n') == "${j.choice.json()}" && dir.listFiles().orEmpty().any { it.nameWithoutExtension == "out" && it.length() > 0 }) {
+                log("上次已經包好，直接存檔"); t.substringAfter('\n').takeIf { it.isNotEmpty() }?.let { remarks[j.id] = it }
+                set { it.copy(state = JobState.PACK, speed = 0) }; return serve(j, dir, title, j.media?.page ?: page, log, set) }
+            packed.delete() }
         when {
             j.media != null -> { page = j.media.page; media(j, j.media, null, dir, log, set) }
             rule != null -> {
@@ -208,8 +272,11 @@ class Kitchen(private val app: Context, val edition: Edition) {
         val rewrite: suspend (String) -> String = { tokens?.rewrite(it) ?: it }
         val h = HlsFetcher(m.headers, rewrite); val c = j.choice; val pace = Pace()
         fun gauge(from: Float, span: Float) = Gauge { done, total -> pace.at(done)?.let { sp -> val p = if (total > 0) from + span * done / total else from
-            set { it.copy(state = JobState.EAT, pct = p.coerceIn(0f, 99f), done = done, total = total, speed = sp) } } }
+            set { it.copy(state = JobState.EAT, pct = p.coerceIn(0f, 99f), done = done, total = total, speed = sp, note = if (it.state == JobState.PARSE) "" else it.note) } } }
         set { it.copy(note = "正在檢查影片檔") }
+        remarks.remove(j.id)
+        fun step(t: String) = set { it.copy(note = t, speed = 0) }
+        fun fixed(f: HlsFetcher) { f.repairs?.say()?.takeIf { it.isNotEmpty() }?.let { log(it); remarks.merge(j.id, it) { a, b -> if (a == b) a else "$a；$b" } } }
         var subs = m.subs; var video: File? = null; var audio: File? = null
         when (m.type) {
             MediaType.HLS -> {
@@ -218,17 +285,18 @@ class Kitchen(private val app: Context, val edition: Edition) {
                     val master = Hls.master(text, m.url); if (master.drm) throw Trouble("這支影片有版權保護，無法下載")
                     val want = if (c.kind == Kind.AUDIO) master.pick(1) else master.pick(c.height)
                     // 選的畫質檔案壞了，就由近到遠換其他畫質；字幕不需要影片檔
-                    val v = if (c.kind == Kind.SUBS) want else (listOf(want) + (master.variants - want).sortedWith(compareBy({ it.height > want.height }, { kotlin.math.abs(it.height - want.height) }))).firstNotNullOfOrNull { x ->
+                    val order = listOf(want) + (master.variants - want).sortedWith(compareBy({ it.height > want.height }, { kotlin.math.abs(it.height - want.height) }))
+                    val v = if (c.kind == Kind.SUBS) want else order.firstNotNullOfOrNull { x ->
                         try { h.check(h.load(x.url)); x } catch (e: IOException) { if (e !is DeadSource && !(e is HttpError && e.code in 400..499)) throw e; log("${x.height}p 的檔案壞了（${(e as? DeadSource)?.what ?: e.message}）"); null } } ?: throw DeadSource("所有畫質")
                     val sound = master.audioFor(v)
                     subs = subs + master.subsFor(v).map { SubRef(it.url!!, it.lang) }
                     log("選擇 ${v.height}p（共 ${master.variants.size} 種畫質）"); if (c.kind == Kind.VIDEO) set { it.copy(height = v.height) }
                     if (c.kind != Kind.SUBS) {
                         val soundOnly = c.kind == Kind.AUDIO && sound != null
-                        if (!soundOnly) video = h.fetch(h.load(v.url), File(dir, "v${v.height}"), gauge(0f, if (sound == null) 97f else 87f))
-                        if (sound != null) audio = h.fetch(h.load(sound.url!!), File(dir, "a"), gauge(if (soundOnly) 0f else 87f, if (soundOnly) 97f else 10f))
+                        if (!soundOnly) { video = h.fetch(h.load(v.url), File(dir, "v${v.height}"), gauge(0f, if (sound == null) 97f else 87f), (order - v).map { Donor(it.height, it.url) }, j.loose, log, ::step); fixed(h) }
+                        if (sound != null) { audio = h.fetch(h.load(sound.url!!), File(dir, "a"), gauge(if (soundOnly) 0f else 87f, if (soundOnly) 97f else 10f), loose = j.loose, log = log, step = ::step); fixed(h) }
                     }
-                } else if (c.kind != Kind.SUBS) video = h.fetch(h.load(m.url).also { h.check(it) }, File(dir, "v"), gauge(0f, 97f))
+                } else if (c.kind != Kind.SUBS) { video = h.fetch(h.load(m.url).also { h.check(it) }, File(dir, "v"), gauge(0f, 97f), loose = j.loose, log = log, step = ::step); fixed(h) }
             }
             MediaType.DASH -> { engine().fetch(FetchTask(m.url, c.copy(subMode = SubMode.NONE), dir, m.headers, Http.cookies(m.url)), { t -> set { it.copy(state = if (t.packing) JobState.PACK else JobState.EAT, pct = t.pct ?: it.pct, done = t.done, total = t.total, speed = t.speed, height = if (t.height > 0) t.height else it.height) } }, log) }
             else -> if (c.kind != Kind.SUBS) video = File(dir, "source." + (m.url.toHttpUrlOrNull()?.pathSegments?.last()?.substringAfterLast('.', "")?.lowercase()?.takeIf { it in setOf("mp4", "webm", "mkv", "mov", "m4v", "flv", "mp3", "m4a", "ogg", "opus", "wav", "flac") } ?: "mp4"))
@@ -250,6 +318,8 @@ class Kitchen(private val app: Context, val edition: Edition) {
             catch (e: Trouble) { out.delete(); if (main.extension == "m3u8") throw e; log("無法轉成 MP4，保留原本格式"); main.renameTo(File(dir, "out.${main.extension}")) }   // 例如 webm 的編碼放不進 mp4
             if (embed.isNotEmpty()) embed.forEach { it.first.delete() }
         }
+        // 包好了就不再需要分段；先刪掉，大影片才不會同時占三份空間
+        if (listOfNotNull(video, audio).any { it.extension == "m3u8" }) { File(dir, "packed").writeText("${c.json()}\n${remarks[j.id].orEmpty()}"); dir.listFiles()?.forEach { if (it.isDirectory) it.deleteRecursively() } }
     }
     private fun pickSubs(l: List<SubRef>, langs: String): List<SubRef> {
         val want = langs.split(','); val all = l.distinctBy { it.url }.groupBy { it.lang }.flatMap { (k, v) -> v.mapIndexed { i, s -> if (i == 0) s else s.copy(lang = "$k-${i + 1}") } }
@@ -269,11 +339,13 @@ class Kitchen(private val app: Context, val edition: Edition) {
             if (j.choice.kind == Kind.VIDEO && !hasVideo && j.media?.type != MediaType.AUDIO) throw Trouble("下載到的檔案裡沒有影像，未存檔")
             log("檢查通過：${h}p，${clock(sec)}，${sizeText(media.length())}")
             val size = media.length(); val u = exporter.save(media, base, folder).toString(); uris += u
+            // 系統可能把重複的檔名改成「名稱 (1)」；字幕要跟著改，播放器才對得起來
+            val real = mover.name(u)?.substringBeforeLast('.') ?: base
+            try { subs.forEach { f -> uris += exporter.save(f, "$real.${f.nameWithoutExtension.substringAfterLast('.')}", folder).toString() } } catch (e: Throwable) { withContext(NonCancellable) { uris.forEach { exporter.delete(it) } }; throw e }
             val label = if (hasVideo) (if (h >= 2160) "4K" else "${h}p") else media.extension.uppercase()
             set { it.copy(height = h, seconds = sec, total = size, done = size) }
-            setLibrary { l -> listOf(LibItem(u, now.custom ?: title, j.source, label, Exporter.mimeOf(media.extension), size, sec, page, System.currentTimeMillis())) + l }
-        }
-        subs.forEach { f -> uris += exporter.save(f, "$base.${f.nameWithoutExtension.substringAfterLast('.')}", folder).toString() }
+            setLibrary { l -> listOf(LibItem(u, now.custom ?: title, j.source, label, Exporter.mimeOf(media.extension), size, sec, page, System.currentTimeMillis(), uris.drop(1))) + l }
+        } else subs.forEach { f -> uris += exporter.save(f, "$base.${f.nameWithoutExtension.substringAfterLast('.')}", folder).toString() }
         uris
     }
 

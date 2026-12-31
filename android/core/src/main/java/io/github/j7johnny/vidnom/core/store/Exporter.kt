@@ -38,6 +38,9 @@ class Exporter(private val app: Context) {
     private fun spaceOr(e: Throwable) = if (e is CancellationException || e is Trouble) e else Trouble(if ("ENOSPC" in e.message.orEmpty()) "手機空間不足" else "存檔失敗，請確認手機空間", cause = e)
 
     fun exists(uri: String) = runCatching { app.contentResolver.openFileDescriptor(Uri.parse(uri), "r")!!.close(); true }.getOrDefault(false)
+    /** 確定不在了。隨身碟或記憶卡只是拔掉時不算。 */
+    fun gone(uri: String): Boolean { if (exists(uri)) return false; val u = Uri.parse(uri); if (!DocumentsContract.isDocumentUri(app, u)) return true
+        return runCatching { app.contentResolver.query(DocumentsContract.buildDocumentUriUsingTree(u, DocumentsContract.getTreeDocumentId(u)), null, null, null, null)!!.use { it.count > 0 } }.getOrDefault(false) }
     fun delete(uri: String): Boolean = Uri.parse(uri).let { u -> runCatching { if (DocumentsContract.isDocumentUri(app, u)) DocumentsContract.deleteDocument(app.contentResolver, u) else app.contentResolver.delete(u, null, null) > 0 }.getOrDefault(false) }
 
     /** 確認成品真的有影像（或聲音）；回傳高度與秒數。 */

@@ -42,7 +42,8 @@ private enum class Filter(val label: String, val ok: (Job) -> Boolean) { ALL("�
             item("filter") { Row(Modifier.horizontalScroll(rememberScrollState()).padding(16.dp, 8.dp, 16.dp, 6.dp), Arrangement.spacedBy(4.dp), Alignment.CenterVertically) {
                 Filter.entries.forEach { f -> val on = f == filter; Box(Modifier.heightIn(min = 44.dp).clip(RoundedCornerShape(22.dp)).background(if (on) p.ink else Color.Transparent).tap { filter = f }.semantics { selected = on }, Alignment.Center) {
                     Text("${f.label} ${jobs.count(f.ok)}", Modifier.padding(horizontal = 14.dp), color = if (on) p.bg else p.ink, fontSize = 14.sp, fontWeight = FontWeight.Medium) } }
-                if (filter == Filter.DONE && jobs.any(Filter.DONE.ok)) LinkButton("清空") { ui.kitchen.clearDone(); ui.say("已從清單清空，影片還在片庫") } } }
+                if (filter == Filter.DONE && jobs.any(Filter.DONE.ok)) LinkButton("清空") { ui.kitchen.clearDone(); ui.say("已從清單清空，影片還在片庫") }
+                if (filter == Filter.HELP && jobs.any { it.state == JobState.FAIL }) LinkButton("全部重試") { ui.kitchen.retryAll() } } }
             val shown = jobs.filter(filter.ok)
             if (shown.isEmpty()) item("none") { Text("這裡沒有項目", Modifier.fillMaxWidth().padding(32.dp), color = p.sub, textAlign = TextAlign.Center) }
             items(shown, { it.id }) { j -> JobRow(ui, j, Modifier.animateItem().padding(horizontal = 16.dp, vertical = 5.dp)) }
@@ -89,8 +90,8 @@ private enum class Filter(val label: String, val ok: (Job) -> Boolean) { ALL("�
 
 fun metaOf(k: Kitchen, j: Job): String = when (j.state) {
     JobState.WAIT -> k.waitText(j); JobState.PARSE -> j.note.ifEmpty { "準備中" }; JobState.PACK -> "快好了，正在打包"
-    JobState.EAT -> listOfNotNull("${j.pct.toInt()}%", doneLabel(j).takeIf { j.height > 0 || j.choice.kind != Kind.VIDEO }, j.total.takeIf { it > 0 }?.let { "共 ${sizeText(it)}" }).joinToString("，")
-    JobState.PAUSE -> j.note.ifEmpty { "已暫停在 ${j.pct.toInt()}%" }; JobState.VERIFY -> "需要你幫忙驗證"; JobState.FAIL -> j.note; JobState.DONE -> "${doneLabel(j)}，已存到片庫".let { if (j.choice.kind == Kind.SUBS) "字幕已存到下載資料夾" else it } }
+    JobState.EAT -> listOfNotNull(j.note.ifEmpty { null }, "${j.pct.toInt()}%", doneLabel(j).takeIf { j.height > 0 || j.choice.kind != Kind.VIDEO }, j.total.takeIf { it > 0 }?.let { "共 ${sizeText(it)}" }).joinToString("，")
+    JobState.PAUSE -> j.note.ifEmpty { "已暫停在 ${j.pct.toInt()}%" }; JobState.VERIFY -> "需要你幫忙驗證"; JobState.FAIL -> j.note; JobState.DONE -> "${doneLabel(j)}，已存到片庫".let { if (j.choice.kind == Kind.SUBS) "字幕已存到下載資料夾" else if (j.note.isEmpty()) it else "$it。${j.note}" } }
 
 @Composable private fun JobRow(ui: Ui, j: Job, modifier: Modifier) {
     val p = LocalPal.current; val k = ui.kitchen

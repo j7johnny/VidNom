@@ -51,7 +51,7 @@ object Http {
         var n = 0
         while (true) try { return block() } catch (e: IOException) {
             currentCoroutineContext().ensureActive()
-            if (e is Expired || ++n >= times || e is io.github.j7johnny.vidnom.core.hls.DeadSource && n >= 2 || (e is HttpError && e.code in 400..499 && e.code != 429 && n >= 2)) throw e
+            if (e is Expired || ++n >= times || e is io.github.j7johnny.vidnom.core.hls.DeadSource || (e is HttpError && e.code in 400..499 && e.code != 429 && n >= 2)) throw e
             delay(500L * (1 shl minOf(n, 4)))
         }
     }

@@ -37,17 +37,17 @@ class EatService : Service() {
         cpu = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VidNom:eat").apply { setReferenceCounted(false) }
         @Suppress("DEPRECATION") run { wifi = getSystemService(WifiManager::class.java).createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "VidNom:eat").apply { setReferenceCounted(false) } }
         scope.launch {
-            kitchen.jobs.collect { l ->
-                val act = l.any { it.state.active }
+            combine(kitchen.jobs, kitchen.transfer) { l, t -> l to t }.collect { (l, t) ->
+                val act = l.any { it.state.active } || t != null
                 if (act) { cpu?.acquire(10 * 60_000L); wifi?.acquire() } else { cpu?.release(); wifi?.release() }
-                if (!act && l.none { it.state == JobState.WAIT }) { delay(800); if (kitchen.jobs.value.none { it.state.active || it.state == JobState.WAIT }) { stopSelf(); return@collect } }
+                if (!act && l.none { it.state == JobState.WAIT }) { delay(800); if (kitchen.transfer.value == null && kitchen.jobs.value.none { it.state.active || it.state == JobState.WAIT }) { stopSelf(); return@collect } }
                 Notes.post(this@EatService, Notes.PROGRESS, Notes.progress(this@EatService, kitchen)); delay(1000)
             }
         }
     }
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int { if (i?.action == PAUSE) kitchen.pauseAll(); return START_NOT_STICKY }
     /** Android 15 起每天約 6 小時的上限到了：必須馬上停下。 */
-    override fun onTimeout(startId: Int, fgsType: Int) { kitchen.pauseAll("系統限制背景下載時間，打開 App 就能接著吃"); stopSelf() }
+    override fun onTimeout(startId: Int, fgsType: Int) { kitchen.pauseAll("系統限制背景下載時間，打開 App 就能接著吃"); kitchen.cancelTransfer(); stopSelf() }
     override fun onDestroy() { cpu?.release(); wifi?.release(); scope.cancel(); ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE); super.onDestroy() }
 
     companion object {
@@ -70,8 +70,9 @@ object Notes {
 
     fun progress(c: Context, k: Kitchen): Notification {
         val l = k.jobs.value; val act = l.filter { it.state.active }; val pct = overall(l); val waiting = l.firstOrNull { it.state == JobState.WAIT }
-        val title = if (act.isNotEmpty()) "正在吃 ${act.size} 支影片" else "先休息一下"
-        val text = if (act.isNotEmpty()) "$pct%" + etaText(act).let { if (it.isEmpty()) "" else "，$it" } else waiting?.let(k::waitText).orEmpty()
+        val carry = k.transfer.value
+        val title = if (act.isNotEmpty()) "正在吃 ${act.size} 支影片" else carry?.label ?: "先休息一下"
+        val text = if (act.isEmpty() && carry != null) "${carry.pct}%，${carry.name}" else if (act.isNotEmpty()) "$pct%" + etaText(act).let { if (it.isEmpty()) "" else "，$it" } else waiting?.let(k::waitText).orEmpty()
         val dark = c.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES; val dp = c.resources.displayMetrics.density
         val v = RemoteViews(c.packageName, R.layout.note_progress).apply { setTextViewText(R.id.title, title); setTextViewText(R.id.text, text)
             setImageViewBitmap(R.id.bar, Art.snakeBitmap((300 * dp).toInt(), (34 * dp).toInt(), pct.toFloat(), if (act.isEmpty()) Mood.SLEEP else Mood.EATING, dark, dp)) }
@@ -86,7 +87,7 @@ object Notes {
         val (ch, mood) = when (j.state) { JobState.DONE -> DONE to Mood.FULL; JobState.VERIFY -> HELP to Mood.ASK; JobState.FAIL -> HELP to Mood.SICK; else -> return }
         val b = NotificationCompat.Builder(c, ch).setSmallIcon(R.drawable.ic_note).setColor(Art.ORANGE).setLargeIcon(Art.monsterBitmap(192, mood)).setAutoCancel(true)
         when (j.state) {
-            JobState.DONE -> { b.setContentTitle("${j.name} 吃完了").setContentText("${doneLabel(j)}，${sizeText(j.total)}").setContentIntent(app(c, OPEN_JOB, j.id))
+            JobState.DONE -> { b.setContentTitle("${j.name} 吃完了").setContentText("${doneLabel(j)}，${sizeText(j.total)}").apply { if (j.note.isNotEmpty()) setStyle(NotificationCompat.BigTextStyle().bigText("${doneLabel(j)}，${sizeText(j.total)}\n${j.note}")) }.setContentIntent(app(c, OPEN_JOB, j.id))
                 j.outputs.firstOrNull()?.takeIf { j.choice.kind != Kind.SUBS }?.let { u -> val m = c.contentResolver.getType(Uri.parse(u)) ?: "video/*"
                     fun go(i: Intent, n: Int) = PendingIntent.getActivity(c, id * 2 + n, i, PendingIntent.FLAG_IMMUTABLE)
                     b.addAction(0, "播放", go(play(u, m), 0)).addAction(0, "分享", go(share(u, m), 1)) } }

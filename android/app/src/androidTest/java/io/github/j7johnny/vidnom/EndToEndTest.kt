@@ -95,9 +95,51 @@ class EndToEndTest {
     private suspend fun until(sec: Int = 30, ok: () -> Boolean) = withTimeout(sec * 1000L) { while (!ok()) delay(50) }
 
     private fun fails(url: String, m: MediaRef?, word: String, within: Double) { val t = System.currentTimeMillis(); val j = eat(url, none, m, "e2e 壞源"); assertEquals(k.log(j.id), JobState.FAIL, j.state); assertTrue(j.note, word in j.note); assertTrue("太慢", System.currentTimeMillis() - t < within * 1000) }
-    @Test fun 壞源_只剩佔位圖() = fails("$web/watch", ref("/dead.m3u8"), "已經被移除", 12.0)
+    @Test fun 壞源_只剩佔位圖() = fails("$web/watch", ref("/dead.m3u8"), "不是影片", 12.0)
     @Test fun 壞源_網頁自己也拿不到() = fails("http://localhost:8099/refused", null, "網頁上也播不出來", 15.0)
     @Test fun 壞源_播放器說還沒上傳() = fails("http://localhost:8099/uploading", null, "Video uploading", 20.0)
+    /** 用手機自己的解碼器從頭播到尾，回傳播出的畫面時間（秒）。 */
+    private fun playAll(uri: String): List<Double> { val x = MediaExtractor(); x.setDataSource(app, Uri.parse(uri), null); val i = (0 until x.trackCount).first { x.getTrackFormat(it).getString(MediaFormat.KEY_MIME)!!.startsWith("video") }
+        x.selectTrack(i); val f = x.getTrackFormat(i); val c = android.media.MediaCodec.createDecoderByType(f.getString(MediaFormat.KEY_MIME)!!); c.configure(f, null, null, 0); c.start()
+        val out = ArrayList<Double>(); val info = android.media.MediaCodec.BufferInfo(); var fed = false; val stop = System.currentTimeMillis() + 40_000
+        while (System.currentTimeMillis() < stop) {
+            if (!fed) { val b = c.dequeueInputBuffer(2000); if (b >= 0) { val n = x.readSampleData(c.getInputBuffer(b)!!, 0); if (n < 0) { c.queueInputBuffer(b, 0, 0, 0, 4); fed = true } else { c.queueInputBuffer(b, 0, n, x.sampleTime, 0); x.advance() } } }
+            val o = c.dequeueOutputBuffer(info, 2000); if (o >= 0) { if (info.size > 0) out += info.presentationTimeUs / 1e6; c.releaseOutputBuffer(o, false); if (info.flags and 4 != 0) break }
+        }
+        c.release(); x.release(); return out }
+    @Test fun 壞幾段_用其他畫質補上() { val j = eat("$web/watch", none, ref("/patch.m3u8"), "e2e patch"); ok(j, 720); assertTrue(j.note, "2 段拿不到，已用 360p 補上" in j.note)
+        val t = playAll(j.outputs[0]).sorted(); assertTrue("只播出 ${t.size} 格", t.size > 900); assertTrue("中間有停頓", t.zipWithNext().all { (a, b) -> b - a < 0.2 }) }
+    @Test fun 少一段_保留進度或先存檔() { val f = eat("$web/watch", none, ref("/hole.m3u8"), "e2e hole", 90); assertEquals(JobState.FAIL, f.state); assertEquals(1, f.short); assertTrue(f.note, "還差 1 段（約 2 秒）" in f.note)
+        assertEquals("其他段要留著", 19, File(box.getExternalFilesDir(null), "parts/${f.id}/v720").listFiles()!!.count { it.extension == "ts" })
+        k.settle(f.id); val j = runBlocking { k.jobs.first { l -> l.first { it.id == f.id }.state.active }; stopped(f.id, 90) }; ok(j, 720); assertTrue(j.note, "少了 2 秒，播到 0:14" in j.note)
+        val t = playAll(j.outputs[0]).sorted(); val gaps = t.zipWithNext().filter { (a, b) -> b - a > 0.2 }; assertEquals("$gaps", 1, gaps.size); assertEquals(2.0, gaps[0].second - gaps[0].first, 0.2) }
+    @Test fun 存檔失敗後重試不必重新下載() { k.set { it.copy(folder = "content://com.android.externalstorage.documents/tree/primary%3ANoSuchFolder") }
+        val j = eat("$web/watch", none, ref("/patch.m3u8"), "e2e packed"); assertEquals(JobState.FAIL, j.state)
+        assertEquals("分段應該已經刪掉", 0, File(box.getExternalFilesDir(null), "parts/${j.id}").listFiles()!!.count { it.isDirectory })
+        k.set { it.copy(folder = null) }; k.resume(j.id); val r = runBlocking { k.jobs.first { l -> l.first { it.id == j.id }.state.active }; stopped(j.id) }; ok(r, 720); assertTrue("直接存檔" in k.log(j.id)); assertTrue(r.note, "已用 360p 補上" in r.note) }
+    @Test fun 失敗後換格式再試() { k.set { it.copy(folder = "content://com.android.externalstorage.documents/tree/primary%3ANoSuchFolder") }
+        val j = eat("$web/watch", none, ref("/aes/master.m3u8"), "e2e redo"); assertEquals(JobState.FAIL, j.state); assertEquals(setOf(720, 360), runBlocking { k.probe(j) }.heights.keys)
+        k.set { it.copy(folder = null) }; k.redo(j.id, none.copy(height = 360), "換了名字"); val r = runBlocking { k.jobs.first { l -> l.first { it.id == j.id }.state.active }; stopped(j.id) }
+        ok(r, 360); assertEquals("換了名字", r.name); assertFalse("直接存檔" in k.log(j.id)); assertEquals(1, k.jobs.value.size) }
+
+    private fun sh(c: String) = android.os.ParcelFileDescriptor.AutoCloseInputStream(InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(c)).bufferedReader().use { it.readText() }.trim()
+    private fun carry(l: List<LibItem>, to: String, move: Boolean): String = runBlocking { val said = async(start = CoroutineStart.UNDISPATCHED) { k.said.first() }
+        k.transfer(l, android.provider.DocumentsContract.buildTreeDocumentUri("com.android.externalstorage.documents", "primary:Documents/$to"), to, move); withTimeout(20_000) { said.await() } }
+    /** 資料夾的寫入權限只能由人在選擇畫面給：先在 App 裡選過一次 Documents/VidNomTest，這項測試才會執行。 */
+    @Test fun 匯出和移動_字幕跟著影片() { val dir = "VidNomTest"; org.junit.Assume.assumeTrue("還沒選過 Documents/$dir", app.contentResolver.persistedUriPermissions.any { it.isWritePermission && it.uri.toString().endsWith("Documents%2F$dir") }); sh("rm -rf /sdcard/Documents/$dir"); sh("mkdir -p /sdcard/Documents/$dir")
+        try { val sep = Choice(subMode = SubMode.SEPARATE, langs = "zh")
+            val a = eat("$web/watch", sep, ref("/fmp4/master.m3u8"), "e2e 搬家"); ok(a, 720); val b = eat("$web/watch", sep, ref("/fmp4/master.m3u8"), "e2e 搬家"); ok(b, 720)
+            val lib = k.library.value; assertEquals(listOf(1, 1), lib.map { it.subs!!.size }); lib.forEach { assertEquals("舊版沒記錄的也要找得到", it.subs, k.subsOf(it.copy(subs = null))) }
+            assertTrue(carry(lib, dir, false).startsWith("已匯出 2 支影片和 2 個字幕檔")); assertEquals("匯出不改片庫", lib, k.library.value)
+            val names = sh("ls /sdcard/Documents/$dir").lines().sorted(); assertEquals("$names", 4, names.size)
+            names.filter { it.endsWith(".mp4") }.forEach { v -> assertEquals("$names", 1, names.count { it.endsWith(".srt") && it.startsWith(v.removeSuffix("mp4")) }) }
+            sh("rm -rf /sdcard/Documents/$dir"); sh("mkdir -p /sdcard/Documents/$dir")
+            assertTrue(carry(lib, dir, true).startsWith("已移動 2 支影片和 2 個字幕檔")); val now = k.library.value
+            lib.forEach { v -> (listOf(v.uri) + v.subs!!).forEach { u -> assertTrue("原檔應該刪掉了", runCatching { app.contentResolver.openInputStream(Uri.parse(u))!!.close() }.isFailure) } }
+            assertEquals(4, sh("ls /sdcard/Documents/$dir").lines().size); assertEquals(now.map { it.uri }.toSet(), k.jobs.value.map { it.outputs[0] }.toSet()); assertTrue(playAll(now[0].uri).size > 900)
+            assertTrue(carry(now, dir, true).startsWith("2 支本來就在這個資料夾"))
+        } finally { sh("rm -r /sdcard/Documents/$dir") } }
+    @Test fun 圖床暫時給圖片_回頭重抓就完整() { val j = eat("$web/watch", none, ref("/flaky.m3u8"), "e2e flaky", 90); ok(j, 720); assertEquals("應該全部是原畫質", "", j.note); assertTrue("晚點回頭補" in k.log(j.id)) }
     @Test fun 最高畫質壞掉改用其他畫質() = ok(eat("$web/watch", none, ref("/half.m3u8"), "e2e half"), 360)
     @Test fun 播放鍵沒反應_重新載入後成功() { knob("hits=0"); val j = eat("http://localhost:8099/stuck", none, null, "e2e stuck", 70); ok(j, 720); assertTrue("重新載入網頁" in k.log(j.id)) }
     @Test fun 舊版留下的壞分段要重抓() = runBlocking { knob("slow=2"); val id: Long; try { k.add("$web/watch", none, "e2e 壞段", media = ref("/aes/master.m3u8")); id = k.jobs.value[0].id; val d = File(box.getExternalFilesDir(null), "parts/$id/v720")

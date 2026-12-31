@@ -55,12 +55,14 @@ data class Job(
     val note: String = "", val custom: String? = null, val media: MediaRef? = null, val cellular: Boolean = false,
     val outputs: List<String> = emptyList(), val height: Int = 0, val seconds: Double = 0.0, val thumb: String? = null,
     val trySniff: Boolean = false, val made: Long = System.currentTimeMillis(),
+    /** 還差幾段補不到；loose：使用者說缺幾段也沒關係，先存檔。 */
+    val short: Int = 0, val loose: Boolean = false,
 ) {
     val name get() = custom ?: title
     fun json() = JSONObject().put("id", id).put("url", url).put("title", title).put("source", source).put("choice", choice.json())
         .put("state", state.name).put("pct", pct.toDouble()).put("done", done).put("total", total).put("note", note)
         .put("custom", custom).put("media", media?.json()).put("cellular", cellular).put("outputs", JSONArray(outputs))
-        .put("height", height).put("seconds", seconds).put("thumb", thumb).put("trySniff", trySniff).put("made", made)
+        .put("height", height).put("seconds", seconds).put("thumb", thumb).put("trySniff", trySniff).put("made", made).put("short", short).put("loose", loose)
     companion object {
         fun of(o: JSONObject): Job {
             val st = enumOr(o.optString("state"), JobState.PAUSE)
@@ -69,19 +71,25 @@ data class Job(
                 o.optDouble("pct", 0.0).toFloat(), o.optLong("done"), o.optLong("total"), 0, o.optString("note"),
                 o.str("custom"), MediaRef.of(o.optJSONObject("media")), o.optBoolean("cellular"),
                 o.optJSONArray("outputs").strings(), o.optInt("height"), o.optDouble("seconds", 0.0), o.str("thumb"),
-                o.optBoolean("trySniff"), o.optLong("made"))
+                o.optBoolean("trySniff"), o.optLong("made"), o.optInt("short"), o.optBoolean("loose"))
         }
     }
 }
 
+/** 正在匯出或移動。 */
+data class Transfer(val move: Boolean, val at: Int, val count: Int, val name: String, val pct: Int) { val label get() = "正在${if (move) "移動" else "匯出"} $at/$count" }
+
 /** 片庫裡的一支。與佇列分開保存，移除佇列項目不會影響片庫。 */
 data class LibItem(val uri: String, val title: String, val source: String, val label: String, val mime: String,
-                   val size: Long, val seconds: Double, val page: String, val added: Long) {
+                   val size: Long, val seconds: Double, val page: String, val added: Long,
+                   /** 一起存下的字幕檔；null 表示舊版下載的，沒有記錄。 */
+                   val subs: List<String>? = null) {
     fun json() = JSONObject().put("uri", uri).put("title", title).put("source", source).put("label", label).put("mime", mime)
-        .put("size", size).put("seconds", seconds).put("page", page).put("added", added)
+        .put("size", size).put("seconds", seconds).put("page", page).put("added", added).put("subs", subs?.let { JSONArray(it) })
     companion object {
         fun of(o: JSONObject) = LibItem(o.getString("uri"), o.optString("title"), o.optString("source"), o.optString("label"),
-            o.optString("mime", "video/mp4"), o.optLong("size"), o.optDouble("seconds", 0.0), o.optString("page"), o.optLong("added"))
+            o.optString("mime", "video/mp4"), o.optLong("size"), o.optDouble("seconds", 0.0), o.optString("page"), o.optLong("added"),
+            o.optJSONArray("subs")?.strings())
     }
 }
 

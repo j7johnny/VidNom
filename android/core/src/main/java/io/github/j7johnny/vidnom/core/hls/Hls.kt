@@ -79,9 +79,26 @@ object Hls {
     fun ivOf(s: Segment) = s.key?.iv ?: ByteArray(16).also { for (i in 0 until 8) it[15 - i] = (s.seq shr (8 * i)).toByte() }
 }
 
+/** 狀態碼是 200，拿到的卻是圖片或網頁。有些網站把分段偽裝成圖片放在圖床，圖床有時會真的把它轉檔成小圖，過幾分鐘又恢復；所以不等於影片被刪除。 */
+class DeadSource(val what: String) : java.io.IOException("來源給的不是影片：$what")
+/** 其他段都好了，只差這幾段；進度都留著，晚點再補。 */
+class Gaps(val count: Int, val seconds: Double) : java.io.IOException("還差 $count 段")
+/** 同一支影片的其他畫質，用來補上壞掉的分段。 */
+class Donor(val height: Int, val url: String)
+/** 下載結果有哪些段是補的、哪些段沒有。 */
+class Repairs(val patched: Map<Int, Int>, val missing: List<Int>, private val list: Playlist) {
+    private fun clock(s: Double) = s.toInt().let { if (it >= 3600) "%d:%02d:%02d".format(it / 3600, it / 60 % 60, it % 60) else "%d:%02d".format(it / 60, it % 60) }
+    private fun span(l: Collection<Int>) = l.sumOf { list.segments[it].seconds }.let { if (it < 60) "${Math.round(it)} 秒" else "${it.toInt() / 60} 分 ${it.toInt() % 60} 秒" }
+    /** 給使用者看的說明；完整無缺時是空字串。 */
+    fun say(): String {
+        val from = missing.filter { it - 1 !in missing }.map { i -> clock(list.segments.take(i).sumOf { it.seconds }) }
+        return listOfNotNull(
+            if (patched.isEmpty()) null else "來源有 ${patched.size} 段拿不到，已用 ${patched.values.distinct().sortedDescending().joinToString("、") { "${it}p" }} 補上（共 ${span(patched.keys)}）",
+            if (missing.isEmpty()) null else "來源少了 ${span(missing)}，播到 ${from.take(4).joinToString("、")}${if (from.size > 4) " 等 ${from.size} 處" else ""} 畫面會停住").joinToString("；")
+    }
+}
+
 /** 有些網站在每個分段前加一張 PNG 假裝是圖片；去掉它，並確認後面真的是 MPEG-TS。 */
-/** 影片檔被移除後，圖床常以小圖片或網頁代替，狀態碼仍是 200。 */
-class DeadSource(val what: String) : java.io.IOException("來源的影片檔已經被移除")
 
 object TsFix {
     private val PNG = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
